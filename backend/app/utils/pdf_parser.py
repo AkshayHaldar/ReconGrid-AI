@@ -19,7 +19,12 @@ from app.utils.csv_parser import (
     is_placeholder_ref,
     parse_flexible_date,
 )
-from app.utils.money import parse_amount_and_direction, to_decimal
+from app.utils.money import (
+    UnscaledPaiseAmountError,
+    parse_amount_and_direction,
+    to_decimal,
+    validate_raw_amount_format,
+)
 
 # Known Indian Bank Password Formats / Patterns Guide
 BANK_PASSWORD_FORMATS = [
@@ -244,6 +249,7 @@ class BankPdfParser:
 
                 amount = Decimal("0.00")
                 direction = "CREDIT"
+                amount_idx = None
 
                 raw_dep = clean_cells[dep_idx] if (dep_idx is not None and dep_idx < len(clean_cells)) else ""
                 raw_wdr = clean_cells[wdr_idx] if (wdr_idx is not None and wdr_idx < len(clean_cells)) else ""
@@ -251,17 +257,40 @@ class BankPdfParser:
                 raw_dir = clean_cells[dir_idx] if (dir_idx is not None and dir_idx < len(clean_cells)) else ""
 
                 if raw_dep and to_decimal(raw_dep) > Decimal("0.00"):
+                    amount_idx, amount_text = dep_idx, raw_dep
                     amount = to_decimal(raw_dep)
                     direction = "CREDIT"
                 elif raw_wdr and to_decimal(raw_wdr) > Decimal("0.00"):
+                    amount_idx, amount_text = wdr_idx, raw_wdr
                     amount = to_decimal(raw_wdr)
                     direction = "DEBIT"
                 elif raw_amt:
+                    amount_idx = amt_idx
                     amount_text = re.sub(r"(DR|CR)\.$", r"\1", raw_amt, flags=re.IGNORECASE)
                     amount, direction = parse_amount_and_direction(amount_text)
                     if raw_dir.upper().startswith(("D", "C")):
                         direction = "DEBIT" if raw_dir.upper().startswith("D") else "CREDIT"
-                if amount == Decimal("0.00"):
+                if amount == Decimal("0.00") or amount_idx is None:
+                    continue
+
+                raw_csv_row = {
+                    "date": raw_date,
+                    "description": description,
+                    "ref": raw_ref,
+                    "withdrawal": raw_wdr,
+                    "deposit": raw_dep,
+                    "page": page_idx,
+                }
+                try:
+                    validate_raw_amount_format(
+                        amount_text, col_name=str(table[header_idx][amount_idx]), row_idx=header_idx + row_offset + 2
+                    )
+                except UnscaledPaiseAmountError as exc:
+                    results.append({
+                        "row_index": len(results) + 1,
+                        "validation_error": f"Page {page_idx}, {exc}",
+                        "raw_csv_row": raw_csv_row,
+                    })
                     continue
 
                 row_hash = compute_row_hash(parsed_date, amount, direction, utr, description)
@@ -274,14 +303,7 @@ class BankPdfParser:
                     "direction": direction,
                     "utr": utr if utr else None,
                     "description": description,
-                    "raw_csv_row": {
-                        "date": raw_date,
-                        "description": description,
-                        "ref": raw_ref,
-                        "withdrawal": raw_wdr,
-                        "deposit": raw_dep,
-                        "page": page_idx,
-                    },
+                    "raw_csv_row": raw_csv_row,
                 })
 
         return results

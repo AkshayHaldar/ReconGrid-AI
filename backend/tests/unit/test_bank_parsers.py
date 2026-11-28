@@ -345,3 +345,21 @@ def test_pdf_explicit_direction_and_placeholder_instrument():
     row, = BankPdfParser._extract_tables_from_page(pdf_page, 1)
 
     assert (row["amount"], row["direction"], row["utr"]) == (Decimal("42.75"), "DEBIT", "BOBTEST1111")
+
+
+@pytest.mark.parametrize("amount_header", ["Amount (INR)", "Debit Amount (INR)", "Credit Amount (INR)"])
+def test_csv_and_pdf_flag_ambiguous_integer_amounts_but_accept_decimal_rupees(amount_header):
+    cells = [
+        ["Date", "Remarks", amount_header],
+        ["24-Aug-2026", "Ambiguous transfer", "100000"],
+        ["25-Aug-2026", "Valid transfer", "100000.00"],
+    ]
+    csv_rows = list(BankCsvParser.parse_csv_stream(iter(",".join(row) for row in cells)))
+    pdf_page = MagicMock()
+    pdf_page.extract_tables.return_value = [cells]
+    pdf_rows = BankPdfParser._extract_tables_from_page(pdf_page, 1)
+
+    for error, valid in (csv_rows, pdf_rows):
+        assert "unscaled paise" in error["validation_error"]
+        assert valid["amount"] == Decimal("100000.00")
+    assert csv_rows[1]["row_hash"] == pdf_rows[1]["row_hash"]
