@@ -168,6 +168,12 @@ export const FilterBar: React.FC<FilterBarProps> = ({
                 <option value="REFUND_ADJUSTED" className="bg-[#111318] text-neutral-200">
                   Customer Refund Adjustments
                 </option>
+                <option value="DISPUTE_HOLDBACK" className="bg-[#111318] text-neutral-200">
+                  Dispute Holdbacks
+                </option>
+                <option value="ADJUSTMENT_DEDUCTION" className="bg-[#111318] text-neutral-200">
+                  Settlement Adjustments
+                </option>
                 <option value="FX_ADJUSTED" className="bg-[#111318] text-neutral-200">
                   FX Conversion Adjustments
                 </option>

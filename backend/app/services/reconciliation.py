@@ -26,6 +26,7 @@ from app.core.telemetry import (
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import AUDITED_FIELDS, ReconciliationLog, compute_entry_hash, compute_link_hash
+from app.repositories.adjustment_repo import AdjustmentRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.services.diagnostics import DiagnosticResult, DiagnosticsService
@@ -108,6 +109,7 @@ class ReconciliationEngine:
     def __init__(self, recon_repo: ReconciliationRepository):
         self.recon_repo = recon_repo
         self.settlement_repo = SettlementRepository(recon_repo.session)
+        self.adjustment_repo = AdjustmentRepository(recon_repo.session)
 
     async def reconcile_batch(
         self,
@@ -116,6 +118,7 @@ class ReconciliationEngine:
         batch_id: str = "default",
         *,
         incremental: bool = False,
+        recheck_settlement_ids: frozenset[str] = frozenset(),
     ) -> list[ReconciliationLog]:
         """Runs the deterministic multi-tier matching pipeline across the dataset."""
         with recon_batch_duration_seconds.time():
@@ -126,10 +129,15 @@ class ReconciliationEngine:
                 {settlement.settlement_id for settlement in settlements}
             )
 
+            deductions = await self.adjustment_repo.get_deductions(
+                {settlement.settlement_id for settlement in settlements}
+            )
+
             def evaluate(bank_tx: BankTransaction, settlement: RazorpaySettlement) -> DiagnosticResult:
                 return DiagnosticsService.evaluate_delta(
                     bank_tx, settlement, tolerance,
                     persisted_refund_total=refund_totals.get(settlement.settlement_id, Decimal("0.00")),
+                    deductions=deductions.get(settlement.settlement_id),
                 )
 
             # Precompute settlement cache entries
@@ -161,10 +169,20 @@ class ReconciliationEngine:
             matched_settlement_ids: set[str] = set()
             if incremental:
                 # Reuploads retain resolved decisions and retry only pending or unlogged rows.
+                # Rows on a settlement whose figures just changed are decided again, unless a person resolved them.
+                claims = await self.recon_repo.get_active_claims(batch_id)
+                changed = {
+                    settlements_by_id[i].id for i in recheck_settlement_ids if i in settlements_by_id
+                }
+                rechecked = await self.recon_repo.get_undecided_rows_on(batch_id, changed) if changed else set()
                 bank_transactions = [
-                    tx for tx in bank_transactions if prev_status_map.get(tx.id) in (None, "PENDING_SETTLEMENT_DATA")
+                    tx
+                    for tx in bank_transactions
+                    if prev_status_map.get(tx.id) in (None, "PENDING_SETTLEMENT_DATA") or tx.id in rechecked
                 ]
-                for claim in await self.recon_repo.get_active_claims(batch_id):
+                for claim in claims:
+                    if claim.bank_tx_id in rechecked:
+                        continue
                     settlement = settlements_by_db_id.get(claim.rzp_settlement_id or "")
                     if settlement is None:
                         continue
@@ -492,6 +510,18 @@ class ReconciliationEngine:
 
                 if incremental and was_pending and status == "PENDING_SETTLEMENT_DATA":
                     continue
+
+                # Razorpay says this payout never went through, so a matching credit needs a person to look.
+                if candidate and bank_tx.direction != "DEBIT" and getattr(candidate, "status", None) == "failed":
+                    status = "EXCEPTION"
+                    diagnostic_type = "UNRESOLVED"
+                    confidence = None
+                    matched_tier_metric = None
+                    delta = bank_amount
+                    note = (
+                        f"Razorpay reports settlement {candidate.settlement_id} as failed. Confirm whether the "
+                        f"credit of {format_inr(bank_amount)} belongs to a retried payout."
+                    )
 
                 if candidate:
                     settlement_match_counts.setdefault(candidate.settlement_id, []).append(bank_tx.id)

@@ -49,6 +49,16 @@ class ReconciliationStatusResponse(BaseModel):
         return v
 
 
+class SettlementAdjustmentItem(BaseModel):
+    """Money withheld from (positive) or returned to (negative) the matched payout."""
+
+    adjustment_id: str
+    type: str
+    amount: Decimal = Field(..., decimal_places=2)
+    status: str
+    payment_id: str | None = None
+
+
 class ReconciliationRecordItem(BaseModel):
     id: str
     batch_id: str
@@ -79,6 +89,8 @@ class ReconciliationRecordItem(BaseModel):
         "TDS_194O_DEDUCTION",
         "BATCHED_SETTLEMENT",
         "REFUND_ADJUSTED",
+        "DISPUTE_HOLDBACK",
+        "ADJUSTMENT_DEDUCTION",
         "FX_ADJUSTED",
         "REVERSAL",
         "UNRESOLVED",
@@ -89,6 +101,7 @@ class ReconciliationRecordItem(BaseModel):
     diagnostic_note: str
     matched_at: datetime
     human_action: str | None = None
+    rzp_adjustments: list[SettlementAdjustmentItem] = Field(default_factory=list)
     raw_csv_row: dict[str, Any] | None = None
     raw_rzp_payload: dict[str, Any] | None = None
 
