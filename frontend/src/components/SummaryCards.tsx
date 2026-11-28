@@ -20,6 +20,7 @@ import { DiagnosticType, ReconciliationRecordItem, ReconciliationStatus } from "
 import { formatINR } from "@/lib/formatters";
 import { FeeWaterfallBar } from "./FeeWaterfallBar";
 import { TaxScheduleCard } from "./TaxScheduleCard";
+import { FeeProfilePanel } from "./FeeProfilePanel";
 
 interface SummaryCardsProps {
   status: ReconciliationStatus | null;
@@ -303,6 +304,8 @@ export const SummaryCards: React.FC<SummaryCardsProps> = ({
         batchId={batchId}
         refreshKey={`${status.total_records}-${status.matched_count}-${status.exception_count}`}
       />
+
+      <FeeProfilePanel batchId={batchId} />
 
       {/* Visual Ledger Distribution Bar */}
       <div className="fin-card rounded-lg p-3 shadow-xs space-y-2">

@@ -14,6 +14,7 @@ from typing import NamedTuple
 from app.core.config import settings
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
+from app.services.fee_profile import FeeProfile
 from app.services.tax_schedule import TaxSchedule, build_tax_schedule
 from app.utils.money import calculate_standard_fees, format_inr, is_amount_matching, to_decimal
 
@@ -38,6 +39,51 @@ class DiagnosticsService:
         return build_tax_schedule(batch_id, logs, intra_state=intra_state, refund_totals=refund_totals)
 
     @classmethod
+    def _match_fee_rules(
+        cls,
+        profile: FeeProfile,
+        gross: Decimal,
+        bank_amount: Decimal,
+        tds: Decimal,
+        tolerance: Decimal,
+    ) -> DiagnosticResult | None:
+        """Explains the shortfall with the profile's rules, with and without 194-O TDS.
+
+        Rules that agree on the amount are one explanation (the first is cited). Different amounts
+        that both fit are ambiguous, so the row is only suggested for review.
+        """
+        matches: dict[tuple[Decimal, bool], str] = {}
+        for rule in profile.rules:
+            fee, tax = profile.charges(rule, gross)
+            for with_tds in (False, True) if tds > Decimal("0.00") else (False,):
+                total = fee + tax + (tds if with_tds else Decimal("0.00"))
+                if total <= Decimal("0.00") or not is_amount_matching(gross - bank_amount, total, tolerance):
+                    continue
+                detail = f"rule '{rule.name}' (fee {format_inr(fee)} + GST {format_inr(tax)}"
+                detail += f" + 1% TDS u/s 194-O {format_inr(tds)})" if with_tds else ")"
+                matches.setdefault((total, with_tds), detail)
+        if not matches:
+            return None
+
+        # Closest explanation first; ties keep rule order.
+        ordered = sorted(matches.items(), key=lambda item: abs(gross - bank_amount - item[0][0]))
+        (total, with_tds), detail = ordered[0]
+        ambiguous = len({amount for amount, _ in matches}) > 1
+        if ambiguous:
+            note = (
+                f"Ambiguous fee match, review needed: {'; '.join(d for _, d in ordered)} "
+                f"all fit within {format_inr(tolerance)}."
+            )
+        else:
+            note = f"Difference of {format_inr(total)} matches merchant fee {detail}."
+        return DiagnosticResult(
+            diagnostic_type="TDS_194O_DEDUCTION" if with_tds else "FEE_DEDUCTION",
+            match_status="SUGGESTED" if ambiguous else "MATCHED",
+            delta_amount=total,
+            diagnostic_note=note,
+        )
+
+    @classmethod
     def evaluate_delta(
         cls,
         bank_tx: BankTransaction,
@@ -45,6 +91,7 @@ class DiagnosticsService:
         tolerance: Decimal = Decimal("1.00"),
         *,
         persisted_refund_total: Decimal = Decimal("0.00"),
+        fee_profile: FeeProfile | None = None,
     ) -> DiagnosticResult:
         """Deterministically diagnoses why bank credit/debit differs from gross/net settlement."""
         bank_amount = to_decimal(bank_tx.amount)
@@ -70,6 +117,10 @@ class DiagnosticsService:
             if rzp_gross > Decimal("0.00")
             else (Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
         )
+        # A configured merchant profile replaces the standard estimate. Missing fees are estimated
+        # from its first rule for the refund and FX checks below.
+        if fee_profile and rzp_gross > Decimal("0.00"):
+            estimated_fee, estimated_tax = fee_profile.charges(fee_profile.rules[0], rzp_gross)
         actual_or_est_fees = (fees + tax) if (fees + tax) > Decimal("0.00") else (estimated_fee + estimated_tax)
 
         # Section 194-O TDS calculation
@@ -78,6 +129,9 @@ class DiagnosticsService:
             if rzp_gross > Decimal("0.00")
             else Decimal("0.00")
         )
+
+        if fee_profile and not fee_profile.apply_tds_194o:
+            tds_194o = Decimal("0.00")
 
         # Case 1: Settlement Reversal / Chargeback (Debit Row)
         if bank_tx.direction == "DEBIT":
@@ -123,8 +177,21 @@ class DiagnosticsService:
                 ),
             )
 
+        # Case 2b (merchant profile): the configured rules, in order
+        if fee_profile and rzp_gross > Decimal("0.00"):
+            # Reported fees plus TDS explain the payout better than any estimate.
+            reported = fees + tax
+            if not (
+                reported > Decimal("0.00")
+                and tds_194o > Decimal("0.00")
+                and is_amount_matching(rzp_gross - bank_amount, reported + tds_194o, tolerance)
+            ):
+                matched = cls._match_fee_rules(fee_profile, rzp_gross, bank_amount, tds_194o, tolerance)
+                if matched:
+                    return matched
+
         # Case 2b: Standard 2% MDR Fee + 18% GST estimation
-        if (estimated_fee + estimated_tax > Decimal("0.00")) and is_amount_matching(
+        if not fee_profile and (estimated_fee + estimated_tax > Decimal("0.00")) and is_amount_matching(
             rzp_gross - bank_amount, estimated_fee + estimated_tax, tolerance
         ):
             return DiagnosticResult(

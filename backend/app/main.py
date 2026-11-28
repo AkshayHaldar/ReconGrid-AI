@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -83,7 +84,8 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             "error": {
                 "code": "VALIDATION_ERROR",
                 "message": "Invalid request schema or parameters",
-                "details": exc.errors(),
+                # A validator's own ValueError sits in the error context and is not JSON serializable.
+                "details": jsonable_encoder(exc.errors(), custom_encoder={Exception: str}),
             },
         },
     )
