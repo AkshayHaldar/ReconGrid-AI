@@ -40,3 +40,21 @@ async def lock_batch(session: AsyncSession, batch_id: str) -> None:
         driver = (await connection.get_raw_connection()).driver_connection
         if driver is None or not driver.in_transaction:
             await session.execute(text("BEGIN IMMEDIATE"))
+
+
+# Second key reserved for the ledger-wide freeze lock (two-int form, same namespace as the batch locks).
+_FREEZE_NAMESPACE = BATCH_LOCK_NAMESPACE + 1
+
+
+async def lock_ledger_freeze(session: AsyncSession, *, exclusive: bool = False) -> None:
+    """Keep sign-offs and settlement writes apart; held until commit/rollback.
+
+    Settlements and refunds are shared by all batches, so writers of them take this lock shared and a
+    sign-off takes it exclusive. Always take it before any batch lock. SQLite uses its single write lock.
+    """
+    dialect = _dialect_name(session)
+    if dialect == "postgresql":
+        function = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+        await session.execute(text(f"SELECT {function}(:namespace, 0)"), {"namespace": _FREEZE_NAMESPACE})
+    elif dialect == "sqlite":
+        await lock_batch(session, "")

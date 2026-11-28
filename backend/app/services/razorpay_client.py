@@ -242,7 +242,7 @@ class RazorpayClient:
             setl, created = await self.settlement_repo.upsert_settlement(s_data)
             if created:
                 newly_inserted += 1
-            else:
+            elif created is not None:
                 updated_count += 1
 
         # sync_refunds calls Razorpay with retries, so commit first and do not hold the lock while it waits.
