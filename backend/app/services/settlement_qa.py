@@ -205,10 +205,13 @@ def answer_project_overview_question(query: str, summary: dict | None = None) ->
         return (
             "**Auto-Reconciled Net** is the total value and percentage of bank transactions that were automatically matched against Razorpay settlements with zero delta variance (`OK MATCHED`).\n\n"
             f"• **Current Reconciled Net**: {matched_txs} transactions ({match_pct}%) totaling {reconciled_amt}.\n"
-            "• **How It Works**: The engine evaluates each bank credit across 3 deterministic tiers:\n"
-            "  1. **Tier 1 (Exact Match)**: Exact UTR and payout amount match.\n"
-            "  2. **Tier 2 (Fuzzy Descriptor)**: Bank descriptions matching Razorpay descriptors (>= 90% confidence).\n"
-            "  3. **Tier 3 (Diagnostic Match)**: Automatically calculates and verifies Gateway Fees (2% MDR + 18% GST), Section 194-O TDS (1%), and refund clawbacks."
+            "• **How It Works**: The engine evaluates bank credits across six deterministic stages:\n"
+            "  1. **Tier 1**: Exact UTR and payout amount match.\n"
+            "  2. **Tier 1.5**: Normalized/reference-substring UTR match.\n"
+            "  3. **Tier 2**: Fuzzy descriptor match.\n"
+            "  4. **Tier 0**: Date-window fallback.\n"
+            "  5. **Tier 3**: Fee and tax diagnostics.\n"
+            "  6. **Tier 3b**: Batched payout, subset-sum, and reversal diagnostics."
         )
 
     # 3. CA Review Required / Suggested / Conflicts
@@ -853,7 +856,7 @@ class SettlementQaAgent:
             "- Auto-Reconciled Net: Bank credits matched with Razorpay settlements with zero variance.\n"
             "- CA Review Required: Suggested matches (Tier 2 fuzzy matches >=90%) and multi-candidate conflicts needing CA approval.\n"
             "- Unresolved Variance: Bank entries with no gateway settlement link (exceptions, UPI, bank fees).\n"
-            "- 3 Tiers: Tier 1 (Exact UTR), Tier 2 (Fuzzy Descriptor), Tier 3 (Diagnostic: 2% MDR + 18% GST, 1% Section 194-O TDS, Refund clawbacks).\n"
+            "- Six deterministic stages: Tier 1 (exact UTR), Tier 1.5 (normalized/reference UTR), Tier 2 (fuzzy descriptor), Tier 0 (date-window fallback), Tier 3 (fee/tax diagnostics), and Tier 3b (batched payouts, subset-sum, and reversals).\n"
         )
 
         messages = [{"role": "system", "content": system_prompt}]

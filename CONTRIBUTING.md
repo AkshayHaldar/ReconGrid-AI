@@ -145,7 +145,7 @@ npm run build   # verifies production build compiles without error
 ```bash
 cd backend
 ruff check .          # linting
-black --check .       # formatting check
+ruff format --check . # formatting check
 mypy .                # static type checking
 ```
 
@@ -153,7 +153,7 @@ To auto-fix linting and formatting issues:
 
 ```bash
 ruff check . --fix
-black .
+ruff format .
 ```
 
 ### Frontend
