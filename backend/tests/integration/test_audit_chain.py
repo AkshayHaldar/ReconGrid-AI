@@ -195,7 +195,7 @@ async def test_modifying_amount_in_database_is_detected(db_session: AsyncSession
 
     await db_session.execute(
         text("UPDATE reconciliation_logs SET delta_amount = :amt WHERE id = :id"),
-        {"amt": "123456.78", "id": victim.id},
+        {"amt": 123456.78, "id": victim.id},
     )
     await db_session.commit()
 
@@ -213,12 +213,12 @@ async def test_modifying_amount_in_database_is_detected(db_session: AsyncSession
     [
         ("match_status", "MATCHED"),
         ("match_tier", "TIER_9"),
-        ("confidence_score", "0.01"),
+        ("confidence_score", 0.01),
         ("diagnostic_type", "FEE_DEDUCTION"),
         ("diagnostic_note", "edited by dba"),
         ("human_action", "APPROVED"),
         ("batch_id", "audit_batch"),  # same value on purpose: no-op must stay VERIFIED
-        ("matched_at", "2020-01-01 00:00:00.000000+00"),
+        ("matched_at", datetime(2020, 1, 1, tzinfo=UTC)),
         ("rzp_settlement_id", None),
     ],
 )
@@ -268,7 +268,7 @@ async def test_editing_created_at_is_detected(db_session: AsyncSession):
     victim = logs[1]
     await db_session.execute(
         text("UPDATE reconciliation_logs SET created_at = :ts WHERE id = :id"),
-        {"ts": "2030-01-01 00:00:00.000000+00", "id": victim.id},
+        {"ts": datetime(2030, 1, 1, tzinfo=UTC), "id": victim.id},
     )
     await db_session.commit()
     result = await _verify(db_session)
