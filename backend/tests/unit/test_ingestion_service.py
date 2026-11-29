@@ -168,3 +168,58 @@ async def test_bank_upload_endpoint_returns_413_envelope_when_row_limit_exceeded
     assert body["data"] is None
     assert body["error"]["code"] == "CSV_ROW_LIMIT_EXCEEDED"
     assert body["error"]["details"] == {"max_rows": 2}
+
+
+@pytest.mark.asyncio
+async def test_ingestion_extension_precedence_with_mismatched_mime_types(
+    db_session: AsyncSession,
+    monkeypatch,
+):
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from app.utils.pdf_parser import BankPdfParser
+
+    service = IngestionService(db_session)
+
+    # 1. .csv filename paired with application/pdf must still parse as CSV, not PDF
+    csv_content = (
+        b"Date,Chq/Ref No.,Narration,Deposit Amt.,Withdrawal Amt.\n"
+        b"24/08/2026,CMS002938491901,CMS/002938491901/HDFC/RAZORPAY,12500.00,0.00\n"
+    )
+    csv_as_pdf_mime = UploadFile(
+        filename="statement.csv",
+        file=io.BytesIO(csv_content),
+        headers={"content-type": "application/pdf"},
+    )
+    csv_resp = await service.ingest_statement(csv_as_pdf_mime, batch_id="csv_pdf_mime_batch")
+    assert csv_resp.total_rows_parsed == 1
+    assert csv_resp.inserted_count == 1
+
+    # 2. .pdf filename paired with text/csv must still route to PDF parser
+    pdf_calls: list[bytes] = []
+
+    def fake_parse_pdf(contents: bytes, password: str | None = None):
+        pdf_calls.append(contents)
+        return [
+            {
+                "row_index": 1,
+                "row_hash": "pdf-hash-001",
+                "date": datetime(2026, 8, 24, tzinfo=UTC),
+                "amount": Decimal("5000.00"),
+                "direction": "CREDIT",
+                "utr": "CMS002938491902",
+                "description": "PDF SETTLEMENT",
+            }
+        ]
+
+    monkeypatch.setattr(BankPdfParser, "parse_pdf", fake_parse_pdf)
+    pdf_as_csv_mime = UploadFile(
+        filename="statement.pdf",
+        file=io.BytesIO(b"%PDF-1.4 dummy"),
+        headers={"content-type": "text/csv"},
+    )
+    pdf_resp = await service.ingest_statement(pdf_as_csv_mime, batch_id="pdf_csv_mime_batch")
+    assert pdf_calls == [b"%PDF-1.4 dummy"]
+    assert pdf_resp.total_rows_parsed == 1
+    assert pdf_resp.inserted_count == 1

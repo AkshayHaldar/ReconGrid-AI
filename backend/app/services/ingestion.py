@@ -10,6 +10,7 @@ from fastapi import HTTPException, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.locks import lock_batch
 from app.core.logging import logger
 from app.repositories.bank_repo import BankRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
@@ -124,9 +125,9 @@ class IngestionService:
         filename = file.filename or "statement.csv"
         ext = filename.lower().split(".")[-1] if "." in filename else ""
 
-        # Validate file type with generous browser & OS MIME type fallback
-        content_type = (file.content_type or "").lower().strip()
-        valid_csv = ext in {"csv", "txt"} or content_type in {
+        # Validate file type: explicit file extension takes precedence over mismatched MIME headers
+        content_type = (file.content_type or "").split(";", 1)[0].lower().strip()
+        csv_mimes = {
             "text/csv",
             "application/vnd.ms-excel",
             "text/plain",
@@ -135,7 +136,7 @@ class IngestionService:
             "application/csv",
             "text/x-csv",
         }
-        valid_pdf = ext == "pdf" or content_type in {
+        pdf_mimes = {
             "application/pdf",
             "application/x-pdf",
             "application/acrobat",
@@ -143,8 +144,15 @@ class IngestionService:
             "text/pdf",
             "text/x-pdf",
         }
+        if ext == "pdf":
+            is_pdf, is_csv = True, False
+        elif ext in {"csv", "txt"}:
+            is_pdf, is_csv = False, True
+        else:
+            is_pdf = content_type in pdf_mimes
+            is_csv = not is_pdf and content_type in csv_mimes
 
-        if not (valid_csv or valid_pdf):
+        if not (is_csv or is_pdf):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Invalid file type for '{filename}'. Only CSV and PDF bank statements are supported.",
@@ -152,7 +160,7 @@ class IngestionService:
 
         max_bytes = settings.MAX_CSV_UPLOAD_MB * 1024 * 1024
 
-        if valid_pdf:
+        if is_pdf:
             contents = await _read_bounded_bytes(file, max_bytes=max_bytes)
             try:
                 pdf_rows = BankPdfParser.parse_pdf(contents, password=password)
@@ -262,7 +270,7 @@ class IngestionService:
         logger.info(
             "bank_statement_ingestion_completed",
             filename=filename,
-            file_type="pdf" if valid_pdf else "csv",
+            file_type="pdf" if is_pdf else "csv",
             parsed_rows=parsed_rows_count,
             inserted=inserted_count,
             duplicates=duplicate_count,
@@ -300,6 +308,10 @@ class IngestionService:
                 validation_errors.append(row["validation_error"])
                 continue
             if not batch_locked:
+                # Hold the batch lock from the first write until commit, so a webhook or sync on the same batch
+                # cannot commit an older reconciliation snapshot over this one. It is taken before the audit
+                # chain lock because every other writer gets that one later, when it flushes new log rows.
+                await lock_batch(self.session, batch_id)
                 await self.recon_repo.lock_batch_before_upload(batch_id)
                 batch_locked = True
             valid_rows_count += 1

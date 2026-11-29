@@ -375,3 +375,18 @@ def test_count_data_rows_ignores_preamble_and_blanks():
 
     with pytest.raises(CsvRowLimitExceededError):
         BankCsvParser.count_data_rows(iter(lines), max_rows=1)
+
+
+def test_preamble_without_amount_does_not_beat_real_header():
+    """Verify Date,Description,Reference metadata rows without amounts do not outscore a real Date,Amount header."""
+    lines = [
+        "Date,Description,Reference",
+        "24/08/2026,Account Summary,META001",
+        "Date,Amount",
+        "24/08/2026,5000.00",
+    ]
+    assert BankCsvParser.count_data_rows(iter(lines)) == 1
+    rows = list(BankCsvParser.parse_csv_stream(iter(lines)))
+    assert len(rows) == 1
+    assert rows[0]["amount"] == Decimal("5000.00")
+    assert rows[0]["direction"] == "CREDIT"

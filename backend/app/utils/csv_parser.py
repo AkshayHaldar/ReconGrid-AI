@@ -459,7 +459,7 @@ class BankCsvParser:
                 mapping = cls.detect_headers(fields)
                 score = len(mapping)
                 has_essential = "date" in mapping and (
-                    "deposit" in mapping or "withdrawal" in mapping or "amount" in mapping or "narration" in mapping
+                    "deposit" in mapping or "withdrawal" in mapping or "amount" in mapping
                 )
 
                 if custom_mappings:
