@@ -33,12 +33,14 @@ On the first broken row it stops and reports it:
 
 * `ENTRY_HASH_MISMATCH`: a field of `failed_at_id` was changed (`expected_hash` is the recomputed value, `actual_hash` the stored one).
 * `BROKEN_CHAIN_LINK`: a row before `failed_at_id` was deleted, inserted or reordered (`expected_hash` is the link the row should carry, `actual_hash` what it carries).
+* `WIPED_BATCH`: bank transactions exist for the batch, but all reconciliation logs were deleted (`status: "COMPROMISED"`, `tampered: true`, `total_records: 0`).
+* If the batch does not exist or has no records at all, the verify endpoint reports `status: "EMPTY"` (`tampered: false`, `total_records: 0`).
 
-`GET /api/v1/reconciliation/{batch_id}/audit-certificate` downloads a JSON Audit Compliance Certificate containing the verification result, `content_sha256` of the certificate body and, when `AUDIT_SIGNING_KEY` is set, an HMAC-SHA256 `signature` over the same canonical body. Without the key the certificate is unsigned (`"signed": false`). PDF output is not implemented.
+`GET /api/v1/reconciliation/{batch_id}/audit-certificate` downloads a JSON Audit Compliance Certificate containing the verification result, `content_sha256` of the certificate body and, when `AUDIT_SIGNING_KEY` is set, an HMAC-SHA256 `signature` over the same canonical body. If `status` is `EMPTY`, it returns HTTP 404 since an empty batch cannot be certified. If a batch is compromised or wiped, the certificate reports `status: "COMPROMISED"` instead of certifying it as verified. Without the key the certificate is unsigned (`"signed": false`). PDF output is not implemented.
 
 ## Limits
 
 * The chain is unkeyed SHA-256. Someone who knows the algorithm and has write access can recompute hashes for a row they edit. Store the `chain_head` (or the signed certificate) outside the database at period close to make that visible.
-* Deleting the newest rows of a batch cannot be seen from the chain alone; compare `total_records` / `chain_head` with a previously saved value.
+* Deleting the newest rows of a batch cannot be seen from the chain alone; compare `total_records` / `chain_head` with a previously saved value. Deleting all logs of an existing batch is detected as `WIPED_BATCH`.
 * Existing rows are chained by migration `0002` in `created_at, id` order. Run `alembic upgrade head` after pulling.
-* On PostgreSQL, writers take a per-batch advisory lock until commit so two concurrent runs cannot fork a chain.
+* On PostgreSQL, writers take a per-batch advisory lock (`pg_advisory_xact_lock`) until commit so two concurrent runs cannot fork a chain. Candidate rows in `batch_approve_suggestions` are locked with `FOR UPDATE` within the transaction before seal verification and bulk updates.

@@ -14,6 +14,8 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import select
+
 from app.core.config import settings
 from app.core.logging import logger
 from app.core.telemetry import (
@@ -644,6 +646,14 @@ class _ChainWalker:
     def result(self) -> AuditChainResult:
         if self.failure is not None:
             return replace(self.failure, total_records=self.total)
+        if self.total == 0:
+            return AuditChainResult(
+                status="EMPTY",
+                tampered=False,
+                total_records=0,
+                verified_records=0,
+                chain_head=None,
+            )
         return AuditChainResult(
             status="VERIFIED",
             tampered=False,
@@ -672,7 +682,22 @@ async def verify_batch_audit_chain(recon_repo: ReconciliationRepository, batch_i
     walker = _ChainWalker()
     async for row in recon_repo.stream_chain_rows(batch_id):
         walker.feed(row)
-    return walker.result()
+    result = walker.result()
+    if result.total_records == 0:
+        # Check whether bank_transactions exist for that batch_id so wiping all logs for an existing batch
+        # is flagged instead of certified.
+        stmt = select(BankTransaction.id).where(BankTransaction.batch_id == batch_id).limit(1)
+        has_bank_txs = (await recon_repo.session.execute(stmt)).scalar_one_or_none() is not None
+        if has_bank_txs:
+            return AuditChainResult(
+                status="COMPROMISED",
+                tampered=True,
+                total_records=0,
+                verified_records=0,
+                chain_head=None,
+                reason="WIPED_BATCH",
+            )
+    return result
 
 
 def build_audit_certificate(batch_id: str, result: AuditChainResult, signing_key: str = "") -> dict:

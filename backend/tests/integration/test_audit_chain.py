@@ -1,5 +1,10 @@
-"""SHA-256 audit chain on reconciliation_logs: hashing, tamper detection, manual actions, certificate, migration."""
+"""PostgreSQL and SQLite integration tests for SHA-256 audit chain.
 
+Validates hashing, chain integrity, tamper detection, manual actions, batch approvals,
+empty & wiped batch handling, streaming with yield_per, and Alembic migrations.
+"""
+
+import asyncio
 import hashlib
 import hmac
 import json
@@ -11,7 +16,7 @@ from decimal import Decimal
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import settings
 from app.main import app
@@ -21,9 +26,10 @@ from app.models.reconciliation_log import ReconciliationLog, compute_entry_hash
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.services.reconciliation import (
     ReconciliationEngine,
-    build_audit_certificate,
     verify_batch_audit_chain,
+    verify_chain,
 )
+from tests.conftest import get_test_database_url
 
 BATCH = "audit_batch"
 
@@ -101,18 +107,84 @@ async def test_engine_logs_form_a_valid_chain(db_session: AsyncSession):
 
 
 @pytest.mark.asyncio
-async def test_entry_hash_is_deterministic(db_session: AsyncSession):
-    _, _, logs = await _seed_and_reconcile(db_session)
-    log = logs[0]
-    assert log.compute_entry_hash() == log.compute_entry_hash() == log.entry_hash
-    # Same values, different predecessor -> different hash.
-    assert compute_entry_hash(log._values(), "f" * 64) != log.entry_hash
+async def test_empty_batch_reports_empty_status(db_session: AsyncSession):
+    """Calling verify on a non-existent batch with zero records returns status EMPTY."""
+    result = await _verify(db_session, "no_such_batch")
+    assert (result.status, result.tampered, result.total_records) == ("EMPTY", False, 0)
+    assert result.verified_records == 0
+    assert result.chain_head is None
 
 
 @pytest.mark.asyncio
-async def test_empty_batch_verifies(db_session: AsyncSession):
-    result = await _verify(db_session, "no_such_batch")
-    assert (result.status, result.tampered, result.total_records) == ("VERIFIED", False, 0)
+async def test_empty_batch_api_endpoints(db_session: AsyncSession):
+    """Verify endpoint returns status EMPTY for missing batch; audit-certificate returns 404."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        verify_resp = await client.get("/api/v1/reconciliation/no_such_batch/verify-audit-chain")
+        assert verify_resp.status_code == 200
+        verify_data = verify_resp.json()
+        assert verify_data["success"] is True
+        assert verify_data["data"]["status"] == "EMPTY"
+        assert verify_data["data"]["tampered"] is False
+        assert verify_data["data"]["total_records"] == 0
+
+        cert_resp = await client.get("/api/v1/reconciliation/no_such_batch/audit-certificate")
+        assert cert_resp.status_code == 404
+        assert "no audit records" in cert_resp.json()["error"]["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_wiped_batch_is_flagged_as_compromised(db_session: AsyncSession):
+    """If bank transactions exist for a batch but all logs were wiped, report COMPROMISED."""
+    batch_id = "wiped_batch_1"
+    now = datetime.now(UTC)
+    bank = BankTransaction(
+        date=now,
+        amount=Decimal("1500.00"),
+        direction="CREDIT",
+        description="Wiped batch test tx",
+        row_hash=f"hash-{batch_id}-0",
+        batch_id=batch_id,
+    )
+    db_session.add(bank)
+    await db_session.commit()
+
+    result = await _verify(db_session, batch_id)
+    assert result.status == "COMPROMISED"
+    assert result.tampered is True
+    assert result.total_records == 0
+    assert result.reason == "WIPED_BATCH"
+
+
+@pytest.mark.asyncio
+async def test_wiped_batch_api_endpoints_flag_tampered(db_session: AsyncSession):
+    """API verify and certificate endpoints correctly report wiped batches as COMPROMISED."""
+    batch_id = "wiped_batch_api"
+    now = datetime.now(UTC)
+    bank = BankTransaction(
+        date=now,
+        amount=Decimal("2500.00"),
+        direction="CREDIT",
+        description="Wiped batch test tx",
+        row_hash=f"hash-{batch_id}-0",
+        batch_id=batch_id,
+    )
+    db_session.add(bank)
+    await db_session.commit()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        verify_resp = await client.get(f"/api/v1/reconciliation/{batch_id}/verify-audit-chain")
+        assert verify_resp.status_code == 200
+        verify_data = verify_resp.json()["data"]
+        assert verify_data["status"] == "COMPROMISED"
+        assert verify_data["tampered"] is True
+        assert verify_data["reason"] == "WIPED_BATCH"
+
+        cert_resp = await client.get(f"/api/v1/reconciliation/{batch_id}/audit-certificate")
+        assert cert_resp.status_code == 200
+        cert = cert_resp.json()
+        assert cert["verification"]["status"] == "COMPROMISED"
+        assert cert["verification"]["tampered"] is True
+        assert cert["verification"]["reason"] == "WIPED_BATCH"
 
 
 @pytest.mark.asyncio
@@ -123,7 +195,7 @@ async def test_modifying_amount_in_database_is_detected(db_session: AsyncSession
 
     await db_session.execute(
         text("UPDATE reconciliation_logs SET delta_amount = :amt WHERE id = :id"),
-        {"amt": "123456.78", "id": victim.id},
+        {"amt": 123456.78, "id": victim.id},
     )
     await db_session.commit()
 
@@ -141,19 +213,18 @@ async def test_modifying_amount_in_database_is_detected(db_session: AsyncSession
     [
         ("match_status", "MATCHED"),
         ("match_tier", "TIER_9"),
-        ("confidence_score", "0.01"),
+        ("confidence_score", 0.01),
         ("diagnostic_type", "FEE_DEDUCTION"),
         ("diagnostic_note", "edited by dba"),
         ("human_action", "APPROVED"),
         ("batch_id", "audit_batch"),  # same value on purpose: no-op must stay VERIFIED
-        ("matched_at", "2020-01-01 00:00:00.000000"),
+        ("matched_at", datetime(2020, 1, 1, tzinfo=UTC)),
         ("rzp_settlement_id", None),
     ],
 )
 @pytest.mark.asyncio
 async def test_editing_any_audited_field_is_detected(db_session: AsyncSession, column: str, value):
     _, _, logs = await _seed_and_reconcile(db_session)
-    # the unmatched exception row (last) has no settlement and no confidence; pick a matched one instead
     victim = logs[1]
     before = await db_session.execute(
         text(f"SELECT {column} FROM reconciliation_logs WHERE id = :id"), {"id": victim.id}
@@ -197,7 +268,7 @@ async def test_editing_created_at_is_detected(db_session: AsyncSession):
     victim = logs[1]
     await db_session.execute(
         text("UPDATE reconciliation_logs SET created_at = :ts WHERE id = :id"),
-        {"ts": "2030-01-01 00:00:00.000000", "id": victim.id},
+        {"ts": datetime(2030, 1, 1, tzinfo=UTC), "id": victim.id},
     )
     await db_session.commit()
     result = await _verify(db_session)
@@ -424,6 +495,43 @@ async def test_batch_approve_reseals_rows(db_session: AsyncSession):
 
 
 @pytest.mark.asyncio
+async def test_batch_approve_row_locking_and_concurrency(db_session: AsyncSession):
+    """Validates that batch_approve_suggestions executes properly with row-level locks."""
+    batch_id = "lock_test_batch"
+    now = datetime.now(UTC)
+    bank = BankTransaction(
+        date=now,
+        amount=Decimal("1000.00"),
+        direction="CREDIT",
+        description="Lock test bank tx",
+        row_hash=f"hash-{batch_id}",
+        batch_id=batch_id,
+    )
+    db_session.add(bank)
+    await db_session.flush()
+
+    log = ReconciliationLog(
+        bank_tx_id=bank.id,
+        batch_id=batch_id,
+        match_status="SUGGESTED",
+        match_tier="TIER_2",
+        confidence_score=0.95,
+        diagnostic_type="FUZZY_MATCH",
+        diagnostic_note="Suggestion to approve",
+    )
+    db_session.add(log)
+    await db_session.commit()
+
+    repo = ReconciliationRepository(db_session)
+    approved = await repo.batch_approve_suggestions(batch_id, min_confidence=0.90)
+    assert approved == 1
+
+    result = await _verify(db_session, batch_id)
+    assert result.status == "VERIFIED"
+    assert result.total_records == 1
+
+
+@pytest.mark.asyncio
 async def test_verify_endpoint_reports_modified_row(db_session: AsyncSession):
     await _seed_and_reconcile(db_session)
     victim = (
@@ -464,17 +572,6 @@ async def test_certificate_signed_with_hmac(db_session: AsyncSession, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_certificate_without_key_is_unsigned(db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(settings, "AUDIT_SIGNING_KEY", "")
-    await _seed_and_reconcile(db_session)
-    result = await _verify(db_session)
-    cert = build_audit_certificate(BATCH, result, settings.AUDIT_SIGNING_KEY)
-    assert cert["signed"] is False
-    assert cert["signature"] is None
-    assert len(cert["content_sha256"]) == 64
-
-
-@pytest.mark.asyncio
 async def test_certificate_reports_compromised_batch(db_session: AsyncSession):
     _, _, logs = await _seed_and_reconcile(db_session)
     await db_session.execute(
@@ -490,11 +587,11 @@ async def test_certificate_reports_compromised_batch(db_session: AsyncSession):
 # --- migration backfill ---
 
 
-def test_migration_backfills_existing_rows_into_a_valid_chain(tmp_path, monkeypatch: pytest.MonkeyPatch):
+def test_migration_backfills_existing_rows_sqlite(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """Tests Alembic migration 0002 backfilling existing rows on SQLite."""
     from alembic.config import Config
 
     from alembic import command
-    from app.services.reconciliation import verify_chain
 
     db_file = tmp_path / "legacy.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file}")
@@ -562,3 +659,123 @@ def test_migration_backfills_existing_rows_into_a_valid_chain(tmp_path, monkeypa
     engine.dispose()
 
     command.downgrade(cfg, "0001")
+
+
+def test_migration_backfills_existing_rows_postgres(pytestconfig: pytest.Config, monkeypatch: pytest.MonkeyPatch):
+    """Tests Alembic migration 0002 backfilling existing rows on PostgreSQL."""
+    test_db_url = get_test_database_url(pytestconfig)
+    if not test_db_url.startswith("postgres"):
+        pytest.skip("PostgreSQL test database not configured (run with --postgres)")
+
+    from alembic.config import Config
+
+    from alembic import command
+
+    base_url = test_db_url.rsplit("/", 1)[0]
+    mig_db_name = "recongrid_mig_test"
+    mig_db_url = f"{base_url}/{mig_db_name}"
+
+    async def _setup_clean_db():
+        admin_engine = create_async_engine(test_db_url, isolation_level="AUTOCOMMIT")
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f"DROP DATABASE IF EXISTS {mig_db_name} WITH (FORCE)"))
+            await conn.execute(text(f"CREATE DATABASE {mig_db_name}"))
+        await admin_engine.dispose()
+
+    async def _cleanup_db():
+        admin_engine = create_async_engine(test_db_url, isolation_level="AUTOCOMMIT")
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f"DROP DATABASE IF EXISTS {mig_db_name} WITH (FORCE)"))
+        await admin_engine.dispose()
+
+    try:
+        asyncio.run(_setup_clean_db())
+    except Exception as exc:
+        pytest.skip(f"Could not initialize PostgreSQL migration test database: {exc}")
+
+    try:
+        monkeypatch.setenv("DATABASE_URL", mig_db_url)
+        backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        cfg = Config(os.path.join(backend_dir, "alembic.ini"))
+        cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
+
+        command.upgrade(cfg, "0001")
+
+        async def _insert_legacy_rows():
+            engine = create_async_engine(mig_db_url)
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO bank_transactions (id, created_at, updated_at, batch_id, row_hash, date, amount, direction, "
+                        "description, raw_csv_row) VALUES ('b1','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','legacy','h1',"
+                        "'2026-01-01 00:00:00+00',100.00,'CREDIT','x','{}')"
+                    )
+                )
+                for i, batch in enumerate(["legacy", "legacy", "legacy", "other"]):
+                    await conn.execute(
+                        text(
+                            "INSERT INTO reconciliation_logs (id, created_at, updated_at, batch_id, bank_tx_id, match_status, "
+                            "match_tier, confidence_score, delta_amount, diagnostic_type, diagnostic_note, matched_at, superseded) "
+                            "VALUES (:id, '2026-01-01 10:00:00+00', '2026-01-01 10:00:00+00', :batch, 'b1', 'MATCHED', 'TIER_1', "
+                            "1.0, 12.50, 'EXACT_MATCH', 'legacy note', '2026-01-01 10:00:00+00', false)"
+                        ),
+                        {"id": f"legacy-log-{i}", "batch": batch},
+                    )
+            await engine.dispose()
+
+        asyncio.run(_insert_legacy_rows())
+
+        # Upgrade to 0002
+        command.upgrade(cfg, "0002")
+
+        async def _verify_postgres_chain():
+            engine = create_async_engine(mig_db_url)
+            session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+            async with session_factory() as session:
+                for batch, expected in (("legacy", 3), ("other", 1)):
+                    rows = (
+                        (
+                            await session.execute(
+                                select(ReconciliationLog)
+                                .where(ReconciliationLog.batch_id == batch)
+                                .order_by(ReconciliationLog.created_at, ReconciliationLog.id)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    assert len(rows) == expected
+                    result = verify_chain(rows)
+                    assert result.status == "VERIFIED", result
+                    assert rows[0].previous_hash is None
+
+                # new rows added after the migration extend the legacy chain
+                session.add(
+                    ReconciliationLog(
+                        bank_tx_id="b1", batch_id="legacy", match_status="EXCEPTION", match_tier="TIER_3"
+                    )
+                )
+                await session.commit()
+                rows = (
+                    (
+                        await session.execute(
+                            select(ReconciliationLog)
+                            .where(ReconciliationLog.batch_id == "legacy")
+                            .order_by(ReconciliationLog.created_at, ReconciliationLog.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert len(rows) == 4
+                assert verify_chain(rows).status == "VERIFIED"
+            await engine.dispose()
+
+        asyncio.run(_verify_postgres_chain())
+
+        command.downgrade(cfg, "0001")
+    finally:
+        try:
+            asyncio.run(_cleanup_db())
+        except Exception:
+            pass

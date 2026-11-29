@@ -81,7 +81,7 @@ class ReconciliationRepository:
         return result.scalar_one_or_none()
 
     async def batch_approve_suggestions(self, batch_id: str, min_confidence: float) -> int:
-        """Approve eligible active suggestions with one atomic conditional UPDATE."""
+        """Lock eligible active suggestions, verify intact seals, bulk-approve, and re-seal intact rows."""
         suffix = f" [Batch Approved >= {min_confidence * 100:g}% by CA]"
         conditions = (
             ReconciliationLog.batch_id == batch_id,
@@ -89,12 +89,17 @@ class ReconciliationRepository:
             ReconciliationLog.confidence_score >= min_confidence,
             ReconciliationLog.superseded == False,
         )
+        # Lock candidate rows within the transaction (FOR UPDATE on PostgreSQL) before checking seals,
+        # so concurrent writes or out-of-band edits cannot interleave before the update and re-seal.
+        bind = self.session.bind if self.session.bind is not None else self.session.get_bind()
+        query = select(*audit_columns()).where(*conditions)
+        if bind.dialect.name == "postgresql":
+            query = query.with_for_update()
+
         # The bulk UPDATE bypasses the ORM, so note which rows still match their seal before it runs.
         # Only those are re-sealed afterwards; a row edited with plain SQL keeps its old hash and stays flagged.
         intact_ids: set[str] = set()
-        before = await self.session.stream(
-            select(*audit_columns()).where(*conditions).execution_options(yield_per=CHAIN_STREAM_CHUNK)
-        )
+        before = await self.session.stream(query.execution_options(yield_per=CHAIN_STREAM_CHUNK))
         try:
             async for row in before:
                 if row_matches_seal(row):

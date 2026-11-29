@@ -129,6 +129,11 @@ async def export_audit_certificate(
 ):
     """Downloads a JSON Audit Compliance Certificate for the batch (HMAC-signed when AUDIT_SIGNING_KEY is set)."""
     result = await verify_batch_audit_chain(ReconciliationRepository(db), batch_id)
+    if result.status == "EMPTY":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Batch '{batch_id}' has no audit records to certify.",
+        )
     certificate = build_audit_certificate(batch_id, result, settings.AUDIT_SIGNING_KEY)
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", batch_id)
     return Response(
