@@ -49,37 +49,41 @@ export const SummaryCards: React.FC<SummaryCardsProps> = ({
 
   if (!status || status.total_records === 0) {
     return (
-      <div className="fin-card rounded-xl p-8 mb-4 text-center shadow-xs border border-[#1e222d]">
-        <div className="max-w-lg mx-auto space-y-4">
-          <div className="w-11 h-11 rounded-lg bg-neutral-800 border border-neutral-700 flex items-center justify-center mx-auto text-neutral-300">
-            <ArrowUpRight className="w-5 h-5" />
-          </div>
-          <div className="space-y-1">
-            <h3 className="text-sm font-semibold text-neutral-100 font-sans">
-              No bank statement loaded for this reconciliation cycle
-            </h3>
-            <p className="text-xs text-neutral-400 font-sans leading-relaxed">
-              Upload an HDFC, ICICI, SBI, or Axis bank statement CSV/PDF, or click <strong className="text-neutral-300 font-medium">Seed Test Data</strong> below to populate golden test records.
-            </p>
-          </div>
-          <div className="pt-2 flex flex-wrap justify-center gap-2.5">
-            <button
-              onClick={onOpenUpload}
-              className="px-3.5 py-1.5 bg-neutral-100 hover:bg-white text-neutral-900 rounded-md text-xs font-semibold shadow-xs transition transform active:scale-98 cursor-pointer"
-            >
-              Upload Bank Statement
-            </button>
-            {onOpenSync && (
+      <div className="space-y-2.5 mb-4">
+        <div className="fin-card rounded-xl p-8 text-center shadow-xs border border-[#1e222d]">
+          <div className="max-w-lg mx-auto space-y-4">
+            <div className="w-11 h-11 rounded-lg bg-neutral-800 border border-neutral-700 flex items-center justify-center mx-auto text-neutral-300">
+              <ArrowUpRight className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-neutral-100 font-sans">
+                No bank statement loaded for this reconciliation cycle
+              </h3>
+              <p className="text-xs text-neutral-400 font-sans leading-relaxed">
+                Upload an HDFC, ICICI, SBI, or Axis bank statement CSV/PDF, or click <strong className="text-neutral-300 font-medium">Seed Test Data</strong> below to populate golden test records.
+              </p>
+            </div>
+            <div className="pt-2 flex flex-wrap justify-center gap-2.5">
               <button
-                onClick={onOpenSync}
-                className="px-3.5 py-1.5 bg-[#151820] hover:bg-[#1c202b] border border-[#282e3d] text-neutral-300 hover:text-white rounded-md text-xs font-medium transition transform active:scale-98 cursor-pointer flex items-center gap-1.5"
+                onClick={onOpenUpload}
+                className="px-3.5 py-1.5 bg-neutral-100 hover:bg-white text-neutral-900 rounded-md text-xs font-semibold shadow-xs transition transform active:scale-98 cursor-pointer"
               >
-                <Zap className="w-3.5 h-3.5 text-amber-400" />
-                <span>Seed Test Data</span>
+                Upload Bank Statement
               </button>
-            )}
+              {onOpenSync && (
+                <button
+                  onClick={onOpenSync}
+                  className="px-3.5 py-1.5 bg-[#151820] hover:bg-[#1c202b] border border-[#282e3d] text-neutral-300 hover:text-white rounded-md text-xs font-medium transition transform active:scale-98 cursor-pointer flex items-center gap-1.5"
+                >
+                  <Zap className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Seed Test Data</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
+        {/* Fee rules can be set up before the first statement is reconciled */}
+        <FeeProfilePanel key={batchId} batchId={batchId} />
       </div>
     );
   }
@@ -305,7 +309,7 @@ export const SummaryCards: React.FC<SummaryCardsProps> = ({
         refreshKey={`${status.total_records}-${status.matched_count}-${status.exception_count}`}
       />
 
-      <FeeProfilePanel batchId={batchId} />
+      <FeeProfilePanel key={batchId} batchId={batchId} />
 
       {/* Visual Ledger Distribution Bar */}
       <div className="fin-card rounded-lg p-3 shadow-xs space-y-2">

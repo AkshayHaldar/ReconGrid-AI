@@ -23,6 +23,7 @@ export const FeeProfilePanel: React.FC<{ batchId?: string }> = ({ batchId = "def
   const [profile, setProfile] = useState<FeeProfile | null>(null);
   const [rules, setRules] = useState<DraftRule[]>([]);
   const [applyTds, setApplyTds] = useState(true);
+  const [gstPercent, setGstPercent] = useState("18");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
@@ -30,6 +31,7 @@ export const FeeProfilePanel: React.FC<{ batchId?: string }> = ({ batchId = "def
     setProfile(data);
     setRules(data.rules.map((r) => ({ name: r.name, percent: rateToPercent(r.mdr_rate), flat: r.flat_fee })));
     setApplyTds(data.apply_tds_194o);
+    setGstPercent(rateToPercent(data.gst_rate));
   };
 
   useEffect(() => {
@@ -58,12 +60,13 @@ export const FeeProfilePanel: React.FC<{ batchId?: string }> = ({ batchId = "def
     setMessage("");
     try {
       if (draft.some((rule) => Number(rule.percent) > 10)) throw new Error("MDR % must be 10 or less.");
+      if (Number(gstPercent) > 28) throw new Error("GST % must be 28 or less.");
       const payload = draft.map((rule) => ({
         name: rule.name.trim(),
         mdr_rate: percentToRate(rule.percent),
         flat_fee: rule.flat.trim() || "0",
       }));
-      show(await saveFeeProfile(batchId, payload, applyTds, profile.gst_rate));
+      show(await saveFeeProfile(batchId, payload, applyTds, percentToRate(gstPercent)));
       setMessage("Saved. The rules apply to reconciliation runs from now on.");
     } catch (error) {
       setMessage((error as Error).message);
@@ -137,6 +140,16 @@ export const FeeProfilePanel: React.FC<{ batchId?: string }> = ({ batchId = "def
               </button>
             </div>
           ))}
+          <label className="flex flex-col gap-0.5">
+            GST % on fees
+            <input
+              className={`${inputClass} w-24`}
+              value={gstPercent}
+              required
+              inputMode="decimal"
+              onChange={(e) => setGstPercent(e.target.value)}
+            />
+          </label>
           <label className="flex items-center gap-1 cursor-pointer">
             <input type="checkbox" checked={applyTds} onChange={(e) => setApplyTds(e.target.checked)} />
             <span>Expect 1% TDS u/s 194-O</span>

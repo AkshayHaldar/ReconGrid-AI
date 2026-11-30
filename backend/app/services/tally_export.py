@@ -86,12 +86,12 @@ def build_voucher_lines(
     # Diagnostics can match a TDS/refund payout using estimated MDR when the gateway sent
     # no fee fields. Only book that estimate if it restores the exact voucher balance.
     if fee + tax == ZERO and (tds > ZERO or refund > ZERO or fee_profile):
-        if fee_profile:
-            estimates = [fee_profile.charges(rule, gross) for rule in fee_profile.rules]
-        else:
-            estimates = [
-                calculate_standard_fees(gross, mdr_rate=settings.DEFAULT_MDR_RATE, gst_rate=settings.GST_RATE)[:2]
-            ]
+        estimates = [fee_profile.charges(rule, gross) for rule in fee_profile.rules] if fee_profile else []
+        # The standard estimate stays as the last resort: a row reconciled before the profile
+        # was saved or edited may balance only with it.
+        estimates.append(
+            calculate_standard_fees(gross, mdr_rate=settings.DEFAULT_MDR_RATE, gst_rate=settings.GST_RATE)[:2]
+        )
         for estimated_fee, estimated_tax in estimates:
             if bank_amount + tds + refund + estimated_fee + estimated_tax == gross:
                 fee, tax = estimated_fee, estimated_tax

@@ -87,3 +87,15 @@ def test_tally_voucher_books_the_profile_fee_and_balances():
     debits, credit = build_voucher_lines(log, fee_profile=profile)
     assert is_balanced(debits, credit)
     assert Decimal("1750.00") in [amount for _, amount in debits]
+
+
+def test_tally_voucher_keeps_the_standard_estimate_for_rows_matched_before_the_profile():
+    bank, settlement = make("96640.00")
+    profile = FeeProfile(rules=(FeeRule("Negotiated", Decimal("0.0175")),), gst_rate=GST)
+    log = ReconciliationLog(
+        bank_transaction=bank, rzp_settlement=settlement, match_status="MATCHED",
+        diagnostic_type="TDS_194O_DEDUCTION",
+    )
+    debits, credit = build_voucher_lines(log, fee_profile=profile)
+    assert is_balanced(debits, credit)
+    assert Decimal("2000.00") in [amount for _, amount in debits]
