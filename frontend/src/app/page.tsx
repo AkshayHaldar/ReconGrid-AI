@@ -43,6 +43,7 @@ import {
   canReview,
   isTypingTarget,
   ledgerShortcut,
+  focusAnnouncement,
   moveFocus,
   refocusAfterChange,
 } from "@/lib/ledgerShortcuts";
@@ -453,6 +454,9 @@ export default function DashboardPage() {
   const cancelExportTally = useCallback(() => setIsTallyConfirmOpen(false), []);
 
   const isEmpty = Boolean(status && status.total_records === 0);
+  const focusedPosition = focusedRecordId === null ? -1 : records.findIndex((r) => r.id === focusedRecordId);
+  const focusedLabel =
+    focusedPosition < 0 ? "" : focusAnnouncement(records[focusedPosition], focusedPosition + 1, records.length);
   return (
     <div className="min-h-screen bg-[#090a0f] text-neutral-100 flex flex-col font-sans selection:bg-neutral-800 selection:text-white">
       {/* Header Navigation */}
@@ -545,6 +549,11 @@ export default function DashboardPage() {
             </>
          )}
       </main>
+      {/* Screen readers hear which row A / D will act on as J / K move it */}
+      <div aria-live="polite" aria-atomic="true" className="sr-only" data-testid="ledger-focus-announcer">
+        {focusedLabel}
+      </div>
+
       {/* Slide-out Settlement Q&A Copilot Panel */}
       <SettlementQaPanel
         isOpen={isQaOpen}

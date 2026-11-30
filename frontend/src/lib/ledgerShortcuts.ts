@@ -104,6 +104,29 @@ export function refocusAfterChange(
   return { focusedId: ids[fallback], index: fallback };
 }
 
+const STATUS_WORDS: Record<string, string> = {
+  MATCHED: "matched",
+  SUGGESTED: "suggested match",
+  CONFLICT: "conflict",
+  EXCEPTION: "exception",
+  PENDING_SETTLEMENT_DATA: "pending settlement data",
+};
+
+/**
+ * What a screen reader hears when J/K moves the focused row. The row itself
+ * does not take DOM focus (that would pull focus out of whatever the user has
+ * open), so the dashboard reads this out through a polite live region.
+ */
+export function focusAnnouncement(
+  record: { bank_utr?: string | null; bank_amount?: string; match_status?: string },
+  position: number,
+  total: number
+): string {
+  const status = STATUS_WORDS[record.match_status ?? ""] ?? (record.match_status ?? "").toLowerCase();
+  const what = `Row ${position} of ${total}: ${record.bank_utr || "no UTR"}, ${record.bank_amount ?? ""}, ${status}.`;
+  return canReview(record) ? `${what} Press A to approve or D to deny.` : what;
+}
+
 /** Only rows waiting on a CA decision can be approved or denied from the keyboard. */
 export function canReview(record: { match_status?: string } | undefined): boolean {
   return record?.match_status === "SUGGESTED";

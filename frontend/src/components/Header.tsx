@@ -47,6 +47,16 @@ export const Header: React.FC<HeaderProps> = ({
   const [pulseOpen, setPulseOpen] = useState(false);
   const latestPoll = useRef(0);
 
+  // The modal lists Esc as "Close Drawer / Modal", so it has to close on Esc itself too.
+  useEffect(() => {
+    if (!showShortcuts) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowShortcuts(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showShortcuts]);
+
   // Heartbeat: ask the backend for webhook health now and every 30 seconds.
   useEffect(() => {
     const controller = new AbortController();

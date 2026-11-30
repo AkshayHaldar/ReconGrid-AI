@@ -20,7 +20,7 @@ function compile(file, jsx) {
 
 const shortcuts = {};
 vm.runInNewContext(compile("../src/lib/ledgerShortcuts.ts"), { exports: shortcuts });
-const { ledgerShortcut, moveFocus, refocusAfterChange, isTypingTarget, canReview, revealDelta } = shortcuts;
+const { ledgerShortcut, moveFocus, refocusAfterChange, isTypingTarget, canReview, revealDelta, focusAnnouncement } = shortcuts;
 
 const idle = { overlayOpen: false, rowFocused: false };
 const focused = { overlayOpen: false, rowFocused: true };
@@ -118,6 +118,17 @@ test("revealDelta scrolls only as far as needed to clear the sticky headers", ()
   assert.equal(revealDelta(480, 530, 100, 500), 30); // below the fold: scroll down
   assert.equal(revealDelta(600, 1200, 100, 500), 500); // taller than the band: align its top
   assert.equal(revealDelta(100, 500, 100, 500), 0);
+});
+
+test("focusAnnouncement says which row A/D act on, and only offers them on suggestions", () => {
+  assert.equal(
+    focusAnnouncement({ bank_utr: "UTR1", bank_amount: "1037.00", match_status: "SUGGESTED" }, 2, 60),
+    "Row 2 of 60: UTR1, 1037.00, suggested match. Press A to approve or D to deny."
+  );
+  assert.equal(
+    focusAnnouncement({ bank_utr: null, bank_amount: "5.00", match_status: "CONFLICT" }, 1, 3),
+    "Row 1 of 3: no UTR, 5.00, conflict."
+  );
 });
 
 // Runs the real dashboard page with a tiny stateful hooks shim, so the keydown
@@ -232,6 +243,15 @@ function mountDashboard(initialRecords) {
     store,
     settle,
     table: () => find(tree, "ReconciliationTable"),
+    announced: () => {
+      let text = null;
+      (function walk(node) {
+        if (!node || typeof node !== "object") return;
+        if (node.props?.["data-testid"] === "ledger-focus-announcer") text = node.props.children;
+        React.Children.toArray(node.props?.children).forEach(walk);
+      })(tree);
+      return text;
+    },
     header: () => find(tree, "Header"),
     press(key, extra = {}) {
       let prevented = false;
@@ -243,10 +263,10 @@ function mountDashboard(initialRecords) {
 }
 
 const rows = () => [
-  { id: "r1", match_status: "MATCHED" },
-  { id: "r2", match_status: "SUGGESTED" },
-  { id: "r3", match_status: "SUGGESTED" },
-  { id: "r4", match_status: "CONFLICT" },
+  { id: "r1", match_status: "MATCHED", bank_utr: "U1", bank_amount: "10.00" },
+  { id: "r2", match_status: "SUGGESTED", bank_utr: "U2", bank_amount: "20.00" },
+  { id: "r3", match_status: "SUGGESTED", bank_utr: "U3", bank_amount: "30.00" },
+  { id: "r4", match_status: "CONFLICT", bank_utr: "U4", bank_amount: "40.00" },
 ];
 
 test("dashboard: J/K move the focused row passed to the table", () => {
@@ -261,6 +281,17 @@ test("dashboard: J/K move the focused row passed to the table", () => {
   assert.equal(page.table().focusedRecordId, "r2");
   page.press("Escape");
   assert.equal(page.table().focusedRecordId, null);
+});
+
+test("dashboard: the live region announces the focused row", () => {
+  const page = mountDashboard(rows());
+  assert.equal(page.announced(), "");
+  page.press("j");
+  assert.equal(page.announced(), "Row 1 of 4: U1, 10.00, matched.");
+  page.press("j");
+  assert.equal(page.announced(), "Row 2 of 4: U2, 20.00, suggested match. Press A to approve or D to deny.");
+  page.press("Escape");
+  assert.equal(page.announced(), "");
 });
 
 test("dashboard: A approves and D denies only the focused SUGGESTED row", () => {

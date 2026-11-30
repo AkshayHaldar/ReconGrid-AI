@@ -57,6 +57,10 @@ const SPACER_COLSPAN = 9;
 
 // Gap kept between a keyboard-focused row and the edge it is scrolled to.
 const REVEAL_GAP = 8;
+// Attempts (50 ms apart) to align a row the virtualizer has not mounted yet.
+const REVEAL_TRIES = 10;
+// Second alignment pass once layout above the ledger has settled.
+const REVEAL_SETTLE_MS = 300;
 
 /**
  * Scrolls a row fully into view below both sticky headers: the ledger's own
@@ -547,19 +551,36 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
     if (index < 0) return;
     // Marked as done only once the row was really revealed: right after a
     // reload remounts the table the row is not rendered yet, and the next
-    // render may cancel the timer below before it fires.
-    const reveal = () => {
+    // render may cancel the retries below before they succeed.
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    const align = () => {
       const row = document.getElementById(`record-${focusedRecordId}`);
       if (!row || !scrollRef.current) return false;
       revealRow(row, scrollRef.current);
-      scrolledFocus.current = focusedRecordId;
       return true;
     };
-    if (reveal()) return;
-    // Not mounted by the virtualizer yet: bring it into range, then align it.
-    virtualizer.scrollToIndex(index, { align: "auto" });
-    const timer = setTimeout(reveal, 80);
-    return () => clearTimeout(timer);
+    const reveal = () => {
+      if (!align()) return false;
+      scrolledFocus.current = focusedRecordId;
+      // After an approve/deny the status cards above the ledger refresh a moment
+      // later and can push the row down, so align it once more when that settles.
+      settle = setTimeout(align, REVEAL_SETTLE_MS);
+      return true;
+    };
+    let timer: ReturnType<typeof setInterval> | undefined;
+    if (!reveal()) {
+      // Not mounted by the virtualizer yet: bring it into range, then keep trying
+      // to align it for a moment (measuring can take more than one frame).
+      virtualizer.scrollToIndex(index, { align: "auto" });
+      let tries = 0;
+      timer = setInterval(() => {
+        if (reveal() || ++tries >= REVEAL_TRIES) clearInterval(timer);
+      }, 50);
+    }
+    return () => {
+      clearInterval(timer);
+      clearTimeout(settle);
+    };
   }, [focusedRecordId, sortedRecords, virtualizer]);
 
   const virtualItems = virtualizer.getVirtualItems();
