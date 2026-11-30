@@ -109,3 +109,33 @@ test("the row line follows the event through a retry", () => {
   assert.deepEqual(line("PROCESSED", { eventId: "evt_1", error: "refused" }), ["refused", true]);
   assert.equal(line("PROCESSED", { eventId: "evt_other" }), null);
 });
+
+test("an accepted retry clears the failed badge of that row only", () => {
+  const { markRetryQueued, ingestionLabel, canRetryWebhook } = load("gatewayPulse.ts");
+  const failed = (event_id) => ({ event_id, processing_status: "FAILED", ingestion_status: "FAILED", utr: "U1" });
+
+  const rows = markRetryQueued([failed("evt_1"), failed("evt_2")], "evt_1");
+
+  assert.equal(rows[0].processing_status, "QUEUED");
+  assert.equal(ingestionLabel(rows[0].ingestion_status), "Reconciliation Triggered");
+  assert.equal(canRetryWebhook(rows[0]), false);
+  assert.equal(rows[0].utr, "U1");
+  assert.equal(rows[1].processing_status, "FAILED");
+  assert.equal(rows[1].ingestion_status, "FAILED");
+});
+
+test("Tab stays inside the audit chain dialog", () => {
+  const { trapTabTarget } = load("auditChain.ts");
+  // Close button and download link.
+  assert.equal(trapTabTarget(1, 2, false), 0);
+  assert.equal(trapTabTarget(0, 2, true), 1);
+  assert.equal(trapTabTarget(0, 2, false), null);
+  assert.equal(trapTabTarget(1, 2, true), null);
+  // Only the close button (empty batch): focus stays on it.
+  assert.equal(trapTabTarget(0, 1, false), 0);
+  assert.equal(trapTabTarget(0, 1, true), 0);
+  // Focus ended up outside the dialog.
+  assert.equal(trapTabTarget(-1, 2, false), 0);
+  assert.equal(trapTabTarget(-1, 2, true), 1);
+  assert.equal(trapTabTarget(-1, 0, false), null);
+});

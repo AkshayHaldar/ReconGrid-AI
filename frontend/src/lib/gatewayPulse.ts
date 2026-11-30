@@ -78,6 +78,19 @@ export function canRetryWebhook(event: Pick<WebhookEventItem, "processing_status
   return event.processing_status === "FAILED";
 }
 
+/**
+ * Rows after the server accepted a retry of `eventId`. Both statuses change, the way the server reports a queued
+ * settlement event, so the row does not keep its "Reconciliation Failed" badge if the reload cannot reach the server.
+ */
+export function markRetryQueued<T extends Pick<WebhookEventItem, "event_id" | "processing_status" | "ingestion_status">>(
+  rows: T[],
+  eventId: string
+): T[] {
+  return rows.map((r) =>
+    r.event_id === eventId ? { ...r, processing_status: "QUEUED", ingestion_status: "RECONCILIATION_TRIGGERED" } : r
+  );
+}
+
 /** Outcome of an operator retry, kept per row until the next retry. `error` is set when the request itself was refused. */
 export interface RetryNotice {
   eventId: string;

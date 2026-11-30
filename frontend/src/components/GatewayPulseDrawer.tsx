@@ -10,6 +10,7 @@ import {
   hasMalformedPayload,
   hasSignatureFailure,
   ingestionLabel,
+  markRetryQueued,
   rawBodyOf,
   retryLine,
   signatureLabel,
@@ -224,7 +225,7 @@ export const GatewayPulseDrawer: React.FC<GatewayPulseDrawerProps> = ({ open, he
     try {
       await retryWebhookEvent(eventId);
       // Show the queued state even if the reload below cannot reach the server.
-      setEvents((rows) => rows.map((r) => (r.event_id === eventId ? { ...r, processing_status: "QUEUED" } : r)));
+      setEvents((rows) => markRetryQueued(rows, eventId));
       setRetryNotice({ eventId });
     } catch (e) {
       setRetryNotice({ eventId, error: e instanceof Error ? e.message : "Failed to retry the webhook" });

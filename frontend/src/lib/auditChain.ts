@@ -16,3 +16,13 @@ export function auditVerdict(result: Pick<AuditChainResult, "tampered" | "total_
   }
   return { label: "VERIFIED", badgeClass: "text-emerald-300 bg-emerald-950/50 border-emerald-800/60", canDownload: true };
 }
+
+/**
+ * Which focusable element of an open dialog Tab should move to, or null to let the browser handle it.
+ * `activeIndex` is -1 when focus is outside the dialog.
+ */
+export function trapTabTarget(activeIndex: number, count: number, shiftKey: boolean): number | null {
+  if (count === 0) return null;
+  if (shiftKey) return activeIndex <= 0 ? count - 1 : null;
+  return activeIndex === -1 ? 0 : activeIndex === count - 1 ? 0 : null;
+}

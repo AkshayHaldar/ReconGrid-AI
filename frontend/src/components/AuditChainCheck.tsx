@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Download, ShieldCheck, X } from "lucide-react";
 import { auditCertificateUrl, verifyAuditChain } from "@/lib/api";
-import { auditVerdict } from "@/lib/auditChain";
+import { auditVerdict, trapTabTarget } from "@/lib/auditChain";
 import { AuditChainResult } from "@/lib/types";
 
 /** Runs the SHA-256 audit chain check of a batch and shows the verdict, details and certificate download. */
@@ -13,6 +13,8 @@ export const AuditChainCheck: React.FC<{ batchId: string }> = ({ batchId }) => {
   const [open, setOpen] = useState(false);
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const verifyRef = useRef<HTMLButtonElement>(null);
 
   const verify = async () => {
     setChecking(true);
@@ -32,12 +34,28 @@ export const AuditChainCheck: React.FC<{ batchId: string }> = ({ batchId }) => {
 
   useEffect(() => {
     if (!open) return;
+    // The verify button is disabled while checking, so the browser may have dropped focus to the body.
+    const active = document.activeElement;
+    const opener = active instanceof HTMLElement && active !== document.body ? active : verifyRef.current;
     closeRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        setOpen(false);
+        return;
+      }
+      if (e.key !== "Tab" || !dialogRef.current) return;
+      // Keep Tab inside the dialog while it is open.
+      const focusable = Array.from(dialogRef.current.querySelectorAll<HTMLElement>("button:not([disabled]), a[href]"));
+      const target = trapTabTarget(focusable.indexOf(document.activeElement as HTMLElement), focusable.length, e.shiftKey);
+      if (target === null) return;
+      e.preventDefault();
+      focusable[target].focus();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      opener?.focus?.();
+    };
   }, [open]);
 
   const verdict = result ? auditVerdict(result) : null;
@@ -76,6 +94,7 @@ export const AuditChainCheck: React.FC<{ batchId: string }> = ({ batchId }) => {
         </button>
       )}
       <button
+        ref={verifyRef}
         type="button"
         onClick={verify}
         disabled={checking}
@@ -93,12 +112,13 @@ export const AuditChainCheck: React.FC<{ batchId: string }> = ({ batchId }) => {
           }}
         >
           <div
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby={titleId}
-            className="bg-[#0c0e12] border border-[#1e222d] rounded-xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
+            className="bg-surface-300 border border-surface-border rounded-xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
           >
-            <div className="p-4 bg-[#111318] border-b border-[#1e222d] flex items-center justify-between gap-3 shrink-0">
+            <div className="p-4 bg-surface border-b border-surface-border flex items-center justify-between gap-3 shrink-0">
               <h3 id={titleId} className="flex items-center gap-2 text-sm font-semibold text-neutral-100">
                 SHA-256 Audit Chain
                 <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${verdict.badgeClass}`}>
@@ -124,7 +144,7 @@ export const AuditChainCheck: React.FC<{ batchId: string }> = ({ batchId }) => {
               ))}
             </dl>
             {verdict.canDownload && (
-              <div className="p-4 bg-[#111318] border-t border-[#1e222d] flex justify-end shrink-0">
+              <div className="p-4 bg-surface border-t border-surface-border flex justify-end shrink-0">
                 <a
                   href={auditCertificateUrl(batchId)}
                   download
