@@ -18,9 +18,11 @@ from app.core.logging import logger
 from app.core.security import razorpay_webhook_guard
 from app.models.razorpay_settlement import RazorpayRefund
 from app.models.webhook_event import ProcessedWebhookEvent
+from app.repositories.adjustment_repo import AdjustmentRepository
 from app.repositories.bank_repo import BankRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
+from app.schemas.adjustment import RazorpayDisputePayload
 from app.schemas.common import ApiResponse
 from app.schemas.razorpay import RazorpayRefundPayload
 from app.schemas.webhook import WebhookAckResponse, WebhookEventItem, WebhookHealth
@@ -28,6 +30,9 @@ from app.services.reconciliation import ReconciliationEngine
 from app.utils.money import paise_to_rupees
 
 router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
+
+DISPUTE_PREFIX = "payment.dispute."
+SETTLEMENT_EVENTS = ("settlement.processed", "settlement.failed")
 
 # Deliveries refused before they were accepted are stored with these statuses so the UI can show them.
 REJECTED_SIGNATURE = "REJECTED_SIGNATURE"
@@ -153,7 +158,30 @@ async def reconcile_webhook_event(event_id: str) -> bool:
         try:
             settlement_repo = SettlementRepository(db)
             batch_ids: Sequence[str] = [WEBHOOK_BATCH_ID]
-            if event.event_type == "refund.processed":
+            # Set for events that change a payout already on the ledger: only its rows are decided again.
+            recheck: frozenset[str] = frozenset()
+            if event.event_type.startswith(DISPUTE_PREFIX):
+                entity = event.payload["payload"]["dispute"]["entity"]
+                record = RazorpayDisputePayload.model_validate(entity).to_record(entity)
+                adjustments = AdjustmentRepository(db)
+                record["settlement_id"] = record["settlement_id"] or await adjustments.settlement_for_payment(
+                    record["entity_id"]
+                )
+                # Lock before writing: a sync of one of these batches may be about to update the same rows.
+                stored = await adjustments.get(record["adjustment_id"])
+                linked = (stored.settlement_id if stored else None) or record["settlement_id"]
+                if linked:
+                    await _lock_batches(db, await settlement_repo.get_active_batches_for_settlement(linked))
+                dispute = await adjustments.upsert(record)
+                if not dispute.settlement_id:
+                    # The next settlement report links it to a payout.
+                    event.processing_status = "PROCESSED"
+                    await db.commit()
+                    return True
+                recheck = frozenset({dispute.settlement_id})
+                batch_ids = await settlement_repo.get_active_batches_for_settlement(dispute.settlement_id) or batch_ids
+                await _lock_batches(db, batch_ids)
+            elif event.event_type == "refund.processed":
                 entity = event.payload["payload"]["refund"]["entity"]
                 record = RazorpayRefundPayload.model_validate(entity).to_record(entity)
                 # Lock before writing: a sync of one of these batches may be about to update the same rows.
@@ -176,15 +204,21 @@ async def reconcile_webhook_event(event_id: str) -> bool:
                 tax_inr = paise_to_rupees(setl_data.get("tax", 0))
                 created_ts = setl_data.get("created_at")
                 dt = datetime.fromtimestamp(created_ts, UTC) if created_ts else datetime.now(UTC)
+                settlement_id = setl_data.get("id") or f"setl_{hashlib.sha256(event_id.encode()).hexdigest()[:59]}"
+                if event.event_type == "settlement.failed":
+                    recheck = frozenset({settlement_id})
+                    batch_ids = await settlement_repo.get_active_batches_for_settlement(settlement_id) or batch_ids
+                    await _lock_batches(db, batch_ids)
                 await settlement_repo.upsert_settlement({
-                    "settlement_id": setl_data.get("id")
-                    or f"setl_{hashlib.sha256(event_id.encode()).hexdigest()[:59]}",
+                    "settlement_id": settlement_id,
                     "amount": amount_inr,
                     "gross_amount": amount_inr + fees_inr + tax_inr,
                     "fees": fees_inr,
                     "tax": tax_inr,
                     "utr": setl_data.get("utr"),
-                    "status": setl_data.get("status", "processed"),
+                    "status": (
+                        "failed" if event.event_type == "settlement.failed" else setl_data.get("status", "processed")
+                    ),
                     "settlement_created_at": dt,
                     "raw_payload": setl_data,
                     "is_test_mode": True,
@@ -199,7 +233,12 @@ async def reconcile_webhook_event(event_id: str) -> bool:
             for batch_id in batch_ids:
                 bank_txs = await bank_repo.get_all_by_batch(batch_id)
                 if bank_txs:
-                    await engine.reconcile_batch(bank_txs, all_setls, batch_id=batch_id)
+                    if recheck:
+                        await engine.reconcile_batch(
+                            bank_txs, all_setls, batch_id=batch_id, incremental=True, recheck_settlement_ids=recheck
+                        )
+                    else:
+                        await engine.reconcile_batch(bank_txs, all_setls, batch_id=batch_id)
             event.processing_status = "PROCESSED"
             await db.commit()
             return True
@@ -228,7 +267,7 @@ async def handle_razorpay_webhook(
     db: AsyncSession = Depends(get_db),
 ):
     """Verify and commit the event before acknowledging; reconcile after response."""
-    inr_refund = False
+    inr_refund = inr_dispute = False
     try:
         payload = json.loads(raw_body.decode("utf-8"))
         if not isinstance(payload, dict):
@@ -236,7 +275,7 @@ async def handle_razorpay_webhook(
         settlement = payload.get("payload", {}).get("settlement", {}).get("entity", {})
         if not isinstance(settlement, dict):
             raise ValueError("Settlement entity must be an object")
-        if payload.get("event") == "settlement.processed" and not settlement:
+        if payload.get("event") in SETTLEMENT_EVENTS and not settlement:
             raise ValueError("Settlement events require an entity")
         if payload.get("event") == "refund.processed":
             refund_entity = payload.get("payload", {}).get("refund", {}).get("entity")
@@ -244,6 +283,9 @@ async def handle_razorpay_webhook(
             if refund.status != "processed":
                 raise ValueError("Processed refund events require a processed refund")
             inr_refund = refund.currency == "INR"
+        if str(payload.get("event", "")).startswith(DISPUTE_PREFIX):
+            dispute_entity = payload.get("payload", {}).get("dispute", {}).get("entity")
+            inr_dispute = RazorpayDisputePayload.model_validate(dispute_entity).currency == "INR"
         settlement_id = settlement.get("id")
         if settlement_id is not None and (not isinstance(settlement_id, str) or len(settlement_id) > 64):
             raise ValueError("Invalid settlement ID")
@@ -278,7 +320,7 @@ async def handle_razorpay_webhook(
         logger.info("duplicate_webhook_ignored", event_id=event_id, event_type=event_type)
         return ApiResponse.ok(WebhookAckResponse(status="ok", event_id=event_id, action_taken="DUPLICATE_IGNORED"))
 
-    should_queue = event_type == "settlement.processed" or inr_refund
+    should_queue = event_type in SETTLEMENT_EVENTS or inr_refund or inr_dispute
     db.add(
         ProcessedWebhookEvent(
             razorpay_event_id=event_id,
@@ -318,6 +360,15 @@ def _settlement_entity(payload: Any) -> dict[str, Any]:
     return entity if isinstance(entity, dict) else {}
 
 
+def _is_inr_dispute(event: ProcessedWebhookEvent) -> bool:
+    if not event.event_type.startswith(DISPUTE_PREFIX):
+        return False
+    try:
+        return event.payload["payload"]["dispute"]["entity"]["currency"] == "INR"
+    except (KeyError, TypeError):
+        return False
+
+
 def _event_item(event: ProcessedWebhookEvent) -> WebhookEventItem:
     entity = _settlement_entity(event.payload)
     settlement_id, utr = entity.get("id"), entity.get("utr")
@@ -328,7 +379,7 @@ def _event_item(event: ProcessedWebhookEvent) -> WebhookEventItem:
         signature, ingestion = "MALFORMED", "REJECTED"
     elif event.processing_status == "FAILED":
         signature, ingestion = "VALID", "FAILED"
-    elif event.event_type == "settlement.processed" and entity:
+    elif (event.event_type in SETTLEMENT_EVENTS and entity) or _is_inr_dispute(event):
         signature, ingestion = "VALID", "RECONCILIATION_TRIGGERED"
     else:
         signature, ingestion = "VALID", "IGNORED"

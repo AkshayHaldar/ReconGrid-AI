@@ -390,6 +390,14 @@ _DIAGNOSTIC_EXPLANATIONS: dict[str, str] = {
         "Customer refunds issued in the settlement window were netted off the payout. The engine adds the "
         "refund total back and confirms the bank credit equals gross minus fees, GST and refunds."
     ),
+    "DISPUTE_HOLDBACK": (
+        "Razorpay held back a disputed payment from this payout. The delta equals the dispute amount reported "
+        "for the settlement, together with any refunds netted off the same payout."
+    ),
+    "ADJUSTMENT_DEDUCTION": (
+        "Razorpay applied an adjustment to this payout outside fees, tax and refunds. The delta equals the "
+        "adjustment rows reported for the settlement, together with any refunds netted off it."
+    ),
     "BATCHED_SETTLEMENT": (
         "One bank credit covers several Razorpay settlements. The batching solver searches a ±2 day window and "
         "binds them together when their sum equals the credit."
@@ -416,6 +424,8 @@ _DIAGNOSTIC_ALIASES: dict[str, tuple[str, ...]] = {
     "FEE_DEDUCTION": ("fee_deduction", "fee deduction", "short settlement", "settled short", "paid short"),
     "REFUND_ADJUSTED": ("refund_adjusted", "refund adjusted", "refund adjustment", "refund clawback"),
     "BATCHED_SETTLEMENT": ("batched_settlement", "batched settlement", "batched", "combined settlement", "clubbed"),
+    "DISPUTE_HOLDBACK": ("dispute_holdback", "dispute holdback", "disputed payment"),
+    "ADJUSTMENT_DEDUCTION": ("adjustment_deduction", "adjustment deduction", "settlement adjustment"),
     "REVERSAL": ("reversal", "reversed", "clawback", "charged back"),
     "TDS_194O_DEDUCTION": ("tds_194o", "194-o", "194o"),
     "FX_ADJUSTED": ("fx_adjusted", "fx adjusted", "fx adjustment", "foreign exchange", "currency conversion"),

@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.locks import lock_batch
 from app.models.reconciliation_log import ReconciliationLog
+from app.repositories.adjustment_repo import AdjustmentRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.common import ApiResponse
@@ -28,7 +29,9 @@ from app.schemas.reconciliation import (
     ReconciliationRecordListResponse,
     ReconciliationStatusResponse,
     ScorecardResponse,
+    SettlementAdjustmentItem,
 )
+from app.services.deductions import effective_rows
 from app.services.diagnostics import DiagnosticsService
 from app.services.export_service import XLSX_MEDIA_TYPE, build_reconciliation_workbook
 from app.services.reconciliation import build_audit_certificate, verify_batch_audit_chain
@@ -205,6 +208,21 @@ async def get_reconciliation_records(
             to_date=to_date,
         )
     records = [_map_log_to_item(l) for l in logs]
+    settlement_ids = {r.rzp_settlement_id for r in records if r.rzp_settlement_id}
+    if settlement_ids:
+        adjustments: dict[str, list[SettlementAdjustmentItem]] = {}
+        for row in effective_rows(await AdjustmentRepository(db).list_for_settlements(settlement_ids)):
+            adjustments.setdefault(row.settlement_id or "", []).append(
+                SettlementAdjustmentItem(
+                    adjustment_id=row.adjustment_id,
+                    type=row.type,
+                    amount=to_decimal(row.amount),
+                    status=row.status,
+                    payment_id=row.entity_id,
+                )
+            )
+        for record in records:
+            record.rzp_adjustments = adjustments.get(record.rzp_settlement_id or "", [])
 
     return ApiResponse.ok(
         ReconciliationRecordListResponse(
