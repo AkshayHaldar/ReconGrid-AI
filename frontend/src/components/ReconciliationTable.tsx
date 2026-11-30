@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { observedBlockSize } from "@/lib/rowMeasure";
+import { revealDelta } from "@/lib/ledgerShortcuts";
 import { useVirtualizer, Virtualizer } from "@tanstack/react-virtual";
 import {
   Check,
@@ -27,6 +28,8 @@ import { LedgerSort } from "@/lib/api";
 interface ReconciliationTableProps {
   records: ReconciliationRecordItem[];
   highlightedRecordId: string | null;
+  /** Row picked with J/K on the dashboard; it is outlined and kept in view. */
+  focusedRecordId?: string | null;
   /** Ask the table to scroll a record into view; bump `nonce` to repeat a jump. */
   scrollRequest?: { id: string; nonce: number } | null;
   onApprove: (recordId: string) => void;
@@ -52,6 +55,27 @@ const ROW_HEIGHT = 53;
 // An empty <tr> with only a height collapses to 0 in WebKit; the spacer needs a real cell spanning every column.
 const SPACER_COLSPAN = 9;
 
+// Gap kept between a keyboard-focused row and the edge it is scrolled to.
+const REVEAL_GAP = 8;
+
+/**
+ * Scrolls a row fully into view below both sticky headers: the ledger's own
+ * <thead> inside the scroll box, and the app header on the page. Their heights
+ * change with the viewport width, so they are measured, not hard coded.
+ */
+function revealRow(row: HTMLElement, scrollBox: HTMLElement) {
+  const box = scrollBox.getBoundingClientRect();
+  const headHeight = scrollBox.querySelector("thead")?.getBoundingClientRect().height ?? 0;
+  let rect = row.getBoundingClientRect();
+  scrollBox.scrollTop += revealDelta(rect.top, rect.bottom, box.top + headHeight, box.bottom);
+
+  const appHeader = document.querySelector("header");
+  const pinned = appHeader && ["sticky", "fixed"].includes(getComputedStyle(appHeader).position);
+  const pageTop = pinned ? appHeader.getBoundingClientRect().bottom : 0;
+  rect = row.getBoundingClientRect();
+  window.scrollBy(0, revealDelta(rect.top, rect.bottom, pageTop + REVEAL_GAP, window.innerHeight - REVEAL_GAP));
+}
+
 // Skip the synchronous getBoundingClientRect() the default measurer does when a
 // row mounts (it forces a table layout per row while scrolling). The
 // ResizeObserver entry arrives right after mount with the real size, so until
@@ -71,6 +95,7 @@ interface LedgerRowProps {
   r: ReconciliationRecordItem;
   index: number;
   isHighlighted: boolean;
+  isFocused: boolean;
   isExpanded: boolean;
   copiedKey: string | null;
   measureRef: (node: Element | null) => void;
@@ -88,6 +113,7 @@ const LedgerRow = React.memo(function LedgerRow({
   r,
   index,
   isHighlighted,
+  isFocused,
   isExpanded,
   copiedKey,
   measureRef,
@@ -111,10 +137,11 @@ const LedgerRow = React.memo(function LedgerRow({
           <tr
             id={`record-${r.id}`}
             aria-rowindex={index + 2}
+            aria-current={isFocused ? "true" : undefined}
             onClick={() => onToggle(r.id)}
             className={`border-b border-[#161922] hover:bg-[#141720] cursor-pointer transition-colors duration-100 ${
               index % 2 === 0 ? "table-row-even" : "table-row-odd"
-            } ${isHighlighted ? "citation-highlight" : ""} ${
+            } ${isHighlighted ? "citation-highlight" : ""} ${isFocused ? "ledger-row-focused" : ""} ${
               isDebit ? "bg-rose-950/20 hover:bg-rose-950/30" : ""
             }`}
           >
@@ -406,6 +433,7 @@ const LedgerRow = React.memo(function LedgerRow({
 export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
   records,
   highlightedRecordId,
+  focusedRecordId = null,
   scrollRequest,
   onApprove,
   onDeny,
@@ -421,6 +449,7 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
   const [sortOrder, setSortOrder] = useState<SortOrder>("desc");
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingScroll = useRef<number | null>(null);
+  const scrolledFocus = useRef<string | null>(null);
 
   const handleCopy = useCallback((text: string, id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -504,6 +533,34 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
     }, 80);
     return () => clearTimeout(timer);
   }, [scrollRequest, sortedRecords, virtualizer]);
+
+  // Keep the keyboard-focused row on screen. Only scroll when focus moves (or
+  // after a reload remounts the table), so loading the next page or scrolling
+  // with the mouse does not pull the view back to the focused row.
+  useEffect(() => {
+    if (!focusedRecordId) {
+      scrolledFocus.current = null;
+      return;
+    }
+    if (scrolledFocus.current === focusedRecordId) return;
+    const index = sortedRecords.findIndex((r) => r.id === focusedRecordId);
+    if (index < 0) return;
+    // Marked as done only once the row was really revealed: right after a
+    // reload remounts the table the row is not rendered yet, and the next
+    // render may cancel the timer below before it fires.
+    const reveal = () => {
+      const row = document.getElementById(`record-${focusedRecordId}`);
+      if (!row || !scrollRef.current) return false;
+      revealRow(row, scrollRef.current);
+      scrolledFocus.current = focusedRecordId;
+      return true;
+    };
+    if (reveal()) return;
+    // Not mounted by the virtualizer yet: bring it into range, then align it.
+    virtualizer.scrollToIndex(index, { align: "auto" });
+    const timer = setTimeout(reveal, 80);
+    return () => clearTimeout(timer);
+  }, [focusedRecordId, sortedRecords, virtualizer]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const lastVisibleIndex = virtualItems[virtualItems.length - 1]?.index ?? -1;
@@ -631,6 +688,7 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
                   r={r}
                   index={vi.index}
                   isHighlighted={highlightedRecordId === r.id}
+                  isFocused={focusedRecordId === r.id}
                   isExpanded={expandedRowId === r.id}
                   copiedKey={copiedId === `utr-${r.id}` || copiedId === `setl-${r.id}` ? copiedId : null}
                   measureRef={virtualizer.measureElement}
