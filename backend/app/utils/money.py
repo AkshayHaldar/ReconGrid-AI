@@ -10,6 +10,11 @@ from typing import Any
 # Regex to strip non-numeric currency noise while preserving negative signs and decimals
 CURRENCY_CLEAN_REGEX = re.compile(r"[^\d.\-()+]", re.IGNORECASE)
 
+# Currency symbols and codes, thousands separators and any whitespace around an amount
+_CURRENCY_REGEX = re.compile(r"₹|INR|RS\.?|[,\s\u200b]", re.IGNORECASE)
+# Cr/Dr suffixes or prefixes, with the full stop some banks print after them
+_CR_DR_REGEX = re.compile(r"(?:CR|DR)\.?", re.IGNORECASE)
+
 
 def to_decimal(val: str | float | Decimal | None) -> Decimal:
     """Converts a value safely to Decimal without intermediate float precision loss.
@@ -30,32 +35,13 @@ def to_decimal(val: str | float | Decimal | None) -> Decimal:
         if not clean_str:
             return Decimal("0.00")
 
+        # Remove currency symbols, Cr/Dr markers, commas and spaces
+        clean_str = _CR_DR_REGEX.sub("", _CURRENCY_REGEX.sub("", clean_str))
+
         # Check for accounting parentheses negative format e.g. (1,234.50)
         is_parentheses_neg = clean_str.startswith("(") and clean_str.endswith(")")
         if is_parentheses_neg:
-            clean_str = clean_str[1:-1].strip()
-
-        # Remove currency symbols, INR, Rs., Cr, Dr, commas, spaces, NBSP
-        clean_str = (
-            clean_str
-            .replace("₹", "")
-            .replace("INR", "")
-            .replace("inr", "")
-            .replace("Rs.", "")
-            .replace("Rs", "")
-            .replace("rs.", "")
-            .replace("rs", "")
-            .replace("CR", "")
-            .replace("Cr", "")
-            .replace("cr", "")
-            .replace("DR", "")
-            .replace("Dr", "")
-            .replace("dr", "")
-            .replace(",", "")
-            .replace(" ", "")  # NBSP
-            .replace("\u200b", "")  # Zero-width space
-            .strip()
-        )
+            clean_str = clean_str[1:-1]
 
         if not clean_str:
             return Decimal("0.00")
@@ -86,12 +72,12 @@ def parse_amount_and_direction(raw_val: Any) -> tuple[Decimal, str]:
     if not raw_str or raw_str in {"-", "--", "---", "NA", "N/A", "NIL", "NONE", "."}:
         return Decimal("0.00"), "CREDIT"
 
+    # Drop the currency first, otherwise "₹ -1,200.00" hides its minus sign.
+    marked = _CURRENCY_REGEX.sub("", raw_str)
     is_debit = (
-        raw_str.endswith(" DR")
-        or raw_str.endswith("DR")
-        or raw_str.startswith("DR ")
-        or raw_str.startswith("-")
-        or (raw_str.startswith("(") and raw_str.endswith(")"))
+        marked.startswith(("-", "DR"))
+        or marked.endswith(("DR", "DR."))
+        or (marked.startswith("(") and marked.endswith(")"))
     )
 
     amount = abs(to_decimal(raw_val))
@@ -164,22 +150,7 @@ def validate_raw_amount_format(raw_val: Any, col_name: str = "", row_idx: int = 
     if not raw_str:
         return
 
-    clean_val = (
-        raw_str
-        .replace(",", "")
-        .replace("₹", "")
-        .replace("INR", "")
-        .replace("inr", "")
-        .replace("Rs.", "")
-        .replace("Rs", "")
-        .replace("CR", "")
-        .replace("Cr", "")
-        .replace("cr", "")
-        .replace("DR", "")
-        .replace("Dr", "")
-        .replace("dr", "")
-        .strip()
-    )
+    clean_val = _CR_DR_REGEX.sub("", _CURRENCY_REGEX.sub("", raw_str))
 
     # Check if column explicitly indicates paise formatting
     col_lower = col_name.lower()
