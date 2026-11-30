@@ -30,17 +30,23 @@ class SettlementRepository:
         return result.scalar_one_or_none()
 
     @staticmethod
-    def frozen_settlement_ids():
-        """DB ids of settlements that an active row of a signed-off batch points at."""
-        return (
+    def frozen_settlement_ids(*, include_superseded: bool = False):
+        """DB ids of settlements that an active row of a signed-off batch points at.
+
+        Deletes must pass include_superseded: removing a settlement nulls rzp_settlement_id on old rows
+        too, and that column is part of their audit hash.
+        """
+        stmt = (
             select(ReconciliationLog.rzp_settlement_id)
             .join(ReconciliationBatch, ReconciliationBatch.batch_id == ReconciliationLog.batch_id)
             .where(
                 ReconciliationBatch.is_locked.is_(True),
-                ReconciliationLog.superseded.is_(False),
                 ReconciliationLog.rzp_settlement_id.is_not(None),
             )
         )
+        if not include_superseded:
+            stmt = stmt.where(ReconciliationLog.superseded.is_(False))
+        return stmt
 
     async def upsert_settlement(self, setl_data: dict) -> tuple[RazorpaySettlement, bool | None]:
         """Upserts a settlement based on settlement_id unique constraint.
@@ -106,6 +112,20 @@ class SettlementRepository:
         )
         totals = await self.get_processed_refund_totals(set(ids))
         return {settlement_id: str(amount) for settlement_id, amount in totals.items()}
+
+    async def get_linked_refund_ids(self, refund_ids: list[str]) -> set[str]:
+        """Which of these refunds already have a payout."""
+        linked: set[str] = set()
+        for start in range(0, len(refund_ids), 500):
+            linked.update(
+                await self.session.scalars(
+                    select(RazorpayRefund.refund_id).where(
+                        RazorpayRefund.refund_id.in_(refund_ids[start:start + 500]),
+                        RazorpayRefund.settlement_id.is_not(None),
+                    )
+                )
+            )
+        return linked
 
     async def link_refund(self, refund_id: str, settlement_id: str) -> None:
         await lock_ledger_freeze(self.session)  # a sign-off must not snapshot refunds mid-write

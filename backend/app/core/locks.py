@@ -36,6 +36,9 @@ async def lock_batch(session: AsyncSession, batch_id: str) -> None:
             {"namespace": BATCH_LOCK_NAMESPACE, "key": batch_lock_key(batch_id)},
         )
     elif dialect == "sqlite":
+        # Write pending ORM changes first. Otherwise the autoflush of the BEGIN below would open a
+        # transaction after the check, and SQLite refuses to begin one inside another.
+        await session.flush()
         connection = await session.connection()
         driver = (await connection.get_raw_connection()).driver_connection
         if driver is None or not driver.in_transaction:

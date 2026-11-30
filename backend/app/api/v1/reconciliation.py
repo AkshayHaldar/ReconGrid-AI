@@ -9,7 +9,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,7 +36,9 @@ from app.services.batch_lock import (
     evaluate_preflight,
     guard_batch_unlocked,
     guard_record_unlocked,
-    lock_batch,
+)
+from app.services.batch_lock import (
+    lock_batch as sign_off_batch,
 )
 from app.services.diagnostics import DiagnosticsService
 from app.services.export_service import XLSX_MEDIA_TYPE, build_reconciliation_workbook
@@ -123,7 +125,7 @@ def _lock_status(batch_id: str, batch) -> BatchLockStatus:
 
 @router.get("/{batch_id}/lock", response_model=ApiResponse[BatchLockStatus])
 async def get_batch_lock(
-    batch_id: str,
+    batch_id: str = Path(..., max_length=64),
     db: AsyncSession = Depends(get_db),
 ):
     """Sign-off record for a locked batch, or the live pre-flight checklist for an open one."""
@@ -137,8 +139,8 @@ async def get_batch_lock(
 
 @router.post("/{batch_id}/lock", response_model=ApiResponse[BatchLockStatus])
 async def lock_reconciliation_batch(
-    batch_id: str,
     lock_req: LockBatchRequest,
+    batch_id: str = Path(..., max_length=64),
     db: AsyncSession = Depends(get_db),
 ):
     """Close and sign off a period: runs the pre-flight checks, then makes the batch read-only.
@@ -146,7 +148,7 @@ async def lock_reconciliation_batch(
     422 PREFLIGHT_FAILED when conflicts, pending items or a non-zero trial balance remain,
     409 BATCH_ALREADY_LOCKED when the period was already closed.
     """
-    batch = await lock_batch(ReconciliationRepository(db), batch_id, lock_req.locked_by, lock_req.lock_note)
+    batch = await sign_off_batch(ReconciliationRepository(db), batch_id, lock_req.locked_by, lock_req.lock_note)
     return ApiResponse.ok(_lock_status(batch_id, batch))
 
 

@@ -84,15 +84,19 @@ def evaluate_preflight(summary: dict) -> PreflightResult:
     conflicts = summary["conflict_count"]
     pending = summary["pending_count"]
     records = summary["total_records"]
+    exceptions = summary["exception_count"]
+    suggested = summary["suggested_count"]
+    # Counts as well as the amount, matching is_in_balance: an open zero-value row adds nothing to the variance.
+    balanced = records > 0 and variance == Decimal("0.00") and exceptions == 0 and suggested == 0
 
     if records == 0:
         balance_detail = "The batch has no records to close."
-    elif variance == Decimal("0.00"):
+    elif balanced:
         balance_detail = "Trial balance difference is INR 0.00."
     else:
         balance_detail = (
-            f"Trial balance difference is INR {variance:,.2f}: {summary['exception_count']} exception, "
-            f"{summary['suggested_count']} suggested, {conflicts} conflict and {pending} pending rows are not reconciled."
+            f"Trial balance difference is INR {variance:,.2f}: {exceptions} exception, "
+            f"{suggested} suggested, {conflicts} conflict and {pending} pending rows are not reconciled."
         )
 
     checks = [
@@ -115,7 +119,7 @@ def evaluate_preflight(summary: dict) -> PreflightResult:
         PreflightCheck(
             id="TRIAL_BALANCE",
             label="Trial balance is in balance (difference = INR 0.00)",
-            passed=records > 0 and variance == Decimal("0.00"),
+            passed=balanced,
             detail=balance_detail,
         ),
     ]

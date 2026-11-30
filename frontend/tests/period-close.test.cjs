@@ -71,6 +71,13 @@ test("approve, deny, resolve and batch approve map HTTP 423 to a BATCH_LOCKED er
   await assert.rejects(other.approveRecord("r1"), /Failed to approve record/);
 });
 
+test("gateway sync, demo seed and demo reset map HTTP 423 to a BATCH_LOCKED error", async () => {
+  const api = load("lib/api.ts", { fetch: async () => new Response("{}", { status: 423 }) });
+  for (const call of [() => api.triggerRazorpaySync(100, "aug"), () => api.seedDemoData(60, "aug"), () => api.resetDemoData("aug")]) {
+    await assert.rejects(call(), (err) => err.code === "BATCH_LOCKED" && /locked/.test(err.message));
+  }
+});
+
 // The dashboard, with children replaced by name so props can be inspected.
 function dashboard(status, api = {}) {
   let stateCalls = 0;

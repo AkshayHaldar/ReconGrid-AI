@@ -16,15 +16,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1 import webhooks
 from app.core.config import settings
+from app.core.locks import lock_ledger_freeze
 from app.main import app
 from app.models.bank_transaction import BankTransaction
-from app.models.razorpay_settlement import RazorpaySettlement
+from app.models.razorpay_settlement import RazorpayRefund, RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationBatch, ReconciliationLog
 from app.models.webhook_event import ProcessedWebhookEvent
+from app.repositories import settlement_repo
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.razorpay import RazorpayRefundPayload
+from app.services import razorpay_client
 from app.services.batch_lock import BatchLockedError, ensure_batch_unlocked, lock_batch
+from app.services.razorpay_client import RazorpayClient, RazorpayFetchError
 from app.services.reconciliation import ReconciliationEngine
 
 API = "/api/v1/reconciliation"
@@ -471,6 +475,150 @@ async def test_postgres_sign_off_waits_for_an_in_flight_settlement_write(db_sess
         await writer.commit()
         await asyncio.wait_for(sign_off, 5)
         await signer.commit()
+
+
+def settlement_webhook(event_id: str, settlement_id: str) -> ProcessedWebhookEvent:
+    entity = {"id": settlement_id, "amount": 10000, "fees": 100, "tax": 18}
+    return ProcessedWebhookEvent(
+        razorpay_event_id=event_id,
+        event_type="settlement.processed",
+        processing_status="QUEUED",
+        payload={"event": "settlement.processed", "payload": {"settlement": {"entity": entity}}},
+    )
+
+
+def record_calls(monkeypatch, module, name: str, events: list[str]) -> None:
+    real = getattr(module, name)
+
+    async def spy(*args, **kwargs):
+        events.append(name)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, spy)
+
+
+@pytest.mark.asyncio
+async def test_webhook_takes_the_freeze_lock_before_the_batch_lock(db_session, monkeypatch):
+    db_session.add(settlement_webhook("evt_order", "setl_order"))
+    await db_session.commit()
+    events: list[str] = []
+    record_calls(monkeypatch, webhooks, "lock_ledger_freeze", events)
+    record_calls(monkeypatch, webhooks, "lock_batch", events)
+
+    assert await webhooks.reconcile_webhook_event("evt_order")
+
+    assert events[:2] == ["lock_ledger_freeze", "lock_batch"]
+
+
+@pytest.mark.asyncio
+async def test_sync_takes_the_freeze_lock_before_the_batch_lock(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_ID", "rzp_test_sample_key")
+    events: list[str] = []
+    record_calls(monkeypatch, razorpay_client, "lock_ledger_freeze", events)
+    record_calls(monkeypatch, razorpay_client, "lock_batch", events)
+
+    await RazorpayClient(db_session).sync_settlements(batch_id="aug")
+
+    assert events[:2] == ["lock_ledger_freeze", "lock_batch"]
+
+
+@pytest.mark.asyncio
+async def test_postgres_sign_off_and_webhook_do_not_deadlock(db_session):
+    if db_session.get_bind().dialect.name != "postgresql":
+        pytest.skip("needs real concurrent transactions")
+    await add_log(db_session, "default", "ok", "MATCHED")
+    db_session.add(settlement_webhook("evt_race", "setl_race"))
+    await db_session.commit()
+    sessions = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    async with sessions() as signer:
+        # First half of a sign-off: freeze lock held, batch lock not yet taken.
+        await lock_ledger_freeze(signer, exclusive=True)
+        webhook = asyncio.create_task(webhooks.reconcile_webhook_event("evt_race"))
+        await asyncio.sleep(0.5)
+        assert not webhook.done()
+        # With the old order the webhook already held the batch lock here and PostgreSQL reported a deadlock.
+        await asyncio.wait_for(lock_batch(ReconciliationRepository(signer), "default", "CA Ramesh", None), 5)
+        await signer.commit()
+        assert await asyncio.wait_for(webhook, 5)
+
+
+@pytest.mark.asyncio
+async def test_demo_reset_keeps_settlements_of_superseded_rows_in_a_locked_batch(db_session, client):
+    await add_settled_log(db_session, "aug", "old", "setl_old")
+    old = await db_session.get(ReconciliationLog, "log-old")
+    old.superseded = True
+    await db_session.commit()
+    await add_settled_log(db_session, "aug", "new", "setl_new")
+    assert (await client.post(f"{API}/aug/lock", json=SIGN_OFF)).status_code == 200
+    chain_before = (await client.get(f"{API}/aug/verify-audit-chain")).json()["data"]
+
+    assert (await client.post("/api/v1/demo/reset", params={"batch_id": "sep"})).status_code == 200
+
+    db_session.expire_all()
+    kept = set(await db_session.scalars(select(RazorpaySettlement.settlement_id)))
+    assert kept == {"setl_old", "setl_new"}
+    assert (await reload(db_session, "log-old")).rzp_settlement_id is not None
+    assert (await client.get(f"{API}/aug/verify-audit-chain")).json()["data"] == chain_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_fails", [False, True])
+async def test_refund_sync_calls_razorpay_before_taking_the_freeze_lock(db_session, monkeypatch, report_fails):
+    await add_settled_log(db_session, "aug", "closed", "setl_closed")
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_ID", "rzp_test_key")
+    events: list[str] = []
+    record_calls(monkeypatch, settlement_repo, "lock_ledger_freeze", events)
+    created = int(datetime(2026, 8, 20, tzinfo=UTC).timestamp())
+
+    async def page(self, client, count, skip, *, settlement_month=None):
+        events.append("http")
+        if settlement_month is None:
+            return [{"id": "rfnd_1", "payment_id": "pay_1", "currency": "INR", "amount": 2500,
+                     "status": "processed", "created_at": created}]
+        if report_fails:
+            raise RazorpayFetchError("report unavailable")
+        return [{"type": "refund", "settled": True, "currency": "INR",
+                 "entity_id": "rfnd_1", "settlement_id": "setl_closed"}]
+
+    monkeypatch.setattr(RazorpayClient, "_fetch_refunds_page", page)
+    client = RazorpayClient(db_session)
+    settlements = await SettlementRepository(db_session).get_all()
+    for item in settlements:
+        item.settlement_created_at = datetime(2026, 8, 20, tzinfo=UTC)
+        item.is_test_mode = settings.IS_TEST_MODE
+
+    if report_fails:
+        with pytest.raises(RazorpayFetchError):
+            await client.sync_refunds(settlements=settlements)
+    else:
+        assert await client.sync_refunds(settlements=settlements) == 1
+
+    last_http = max(i for i, name in enumerate(events) if name == "http")
+    assert events.count("http") >= 2
+    assert events.index("lock_ledger_freeze") > last_http
+    stored = (await db_session.scalars(select(RazorpayRefund))).one()
+    assert stored.settlement_id == (None if report_fails else "setl_closed")
+
+
+@pytest.mark.asyncio
+async def test_open_zero_value_exception_blocks_sign_off(db_session, client):
+    await add_log(db_session, "aug", "ok", "MATCHED")
+    await add_log(db_session, "aug", "zero", "EXCEPTION", amount="0.00")
+
+    resp = await client.post(f"{API}/aug/lock", json=SIGN_OFF)
+
+    assert resp.status_code == 422
+    assert [c["id"] for c in resp.json()["error"]["details"]] == ["TRIAL_BALANCE"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["get", "post"])
+async def test_lock_routes_reject_an_overlong_batch_id(client, method):
+    url = f"{API}/{'a' * 65}/lock"
+    resp = await (client.get(url) if method == "get" else client.post(url, json=SIGN_OFF))
+
+    assert resp.status_code == 422
+    assert "PREFLIGHT_FAILED" not in resp.text  # refused by validation, before any batch is looked at
 
 
 def test_alembic_0003_creates_and_drops_reconciliation_batches(tmp_path):

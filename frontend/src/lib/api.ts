@@ -349,7 +349,7 @@ export async function triggerRazorpaySync(count: number = 100, batchId: string =
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ count }),
   });
-  if (!res.ok) throw new Error("Failed to sync Razorpay settlements");
+  if (!res.ok) throw failedWrite(res, "Failed to sync Razorpay settlements");
   const json = await res.json();
   return json.data;
 }
@@ -358,7 +358,7 @@ export async function seedDemoData(count: number = 60, batchId: string = "defaul
   const res = await fetch(`${getApiBase()}/demo/seed?count=${count}&batch_id=${batchId}`, {
     method: "POST",
   });
-  if (!res.ok) throw new Error("Failed to seed demo data");
+  if (!res.ok) throw failedWrite(res, "Failed to seed demo data");
   const json = await res.json();
   return json.data;
 }
@@ -367,7 +367,7 @@ export async function resetDemoData(batchId: string = "default"): Promise<any> {
   const res = await fetch(`${getApiBase()}/demo/reset?batch_id=${batchId}`, {
     method: "POST",
   });
-  if (!res.ok) throw new Error("Failed to reset demo data");
+  if (!res.ok) throw failedWrite(res, "Failed to reset demo data");
   const json = await res.json();
   return json.data;
 }

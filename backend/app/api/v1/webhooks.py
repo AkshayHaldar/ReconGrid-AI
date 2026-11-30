@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import async_session_factory, get_db
-from app.core.locks import lock_batch
+from app.core.locks import lock_batch, lock_ledger_freeze
 from app.core.logging import logger
 from app.core.security import razorpay_webhook_guard
 from app.models.razorpay_settlement import RazorpayRefund
@@ -136,6 +136,9 @@ async def reconcile_webhook_event(event_id: str) -> bool:
     async with async_session_factory() as db:
         try:
             # Serialize snapshots of the batch across API and worker processes, not just coroutines.
+            # The freeze lock always comes first: sign-off takes it before any batch lock, so taking it
+            # later (inside the settlement upsert) could deadlock against a sign-off.
+            await lock_ledger_freeze(db)
             await lock_batch(db, WEBHOOK_BATCH_ID)
             event = await db.scalar(
                 select(ProcessedWebhookEvent)
