@@ -28,10 +28,15 @@ def effective_rows(rows: Iterable[RazorpayAdjustment]) -> list[RazorpayAdjustmen
     return [row for row in rows if (row.settlement_id, row.adjustment_id) not in reported]
 
 
+def _nothing_withheld(row: RazorpayAdjustment) -> bool:
+    """A dispute the merchant won, with no deducted figure, took nothing out of a payout."""
+    return row.type == "dispute" and row.status == "won" and not row.raw_payload.get("amount_deducted")
+
+
 def summarise_deductions(rows: Iterable[RazorpayAdjustment]) -> dict[str, SettlementDeductions]:
     grouped: dict[str, list[RazorpayAdjustment]] = {}
     for row in effective_rows(rows):
-        if row.settlement_id is not None:
+        if row.settlement_id is not None and not _nothing_withheld(row):
             grouped.setdefault(row.settlement_id, []).append(row)
     summary = {}
     for settlement_id, items in grouped.items():

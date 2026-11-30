@@ -8,10 +8,11 @@ import pytest
 
 from app.core.config import settings
 from app.models.bank_transaction import BankTransaction
+from app.models.razorpay_adjustment import RazorpayAdjustment
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.repositories.adjustment_repo import AdjustmentRepository
 from app.schemas.adjustment import RazorpayDisputePayload, RazorpayReportAdjustment
-from app.services.deductions import SettlementDeductions
+from app.services.deductions import SettlementDeductions, summarise_deductions
 from app.services.diagnostics import DiagnosticsService
 from app.services.razorpay_client import RazorpayClient
 
@@ -171,3 +172,16 @@ async def test_sync_stores_only_settled_inr_adjustments_of_known_payouts(db_sess
 
     rows = await AdjustmentRepository(db_session).list_for_settlements({"setl_1", "setl_other"})
     assert [(row.adjustment_id, row.amount) for row in rows] == [("adj_1", Decimal("500.05"))]
+
+
+@pytest.mark.parametrize(
+    ("status", "deducted", "expected"),
+    [("won", 0, None), ("won", 40000, Decimal("400.00")), ("open", 0, Decimal("1000.00"))],
+)
+def test_a_won_dispute_counts_only_what_was_deducted(status, deducted, expected):
+    payload = dispute(status=status, amount_deducted=deducted, settlement_id="setl_1")
+    row = RazorpayAdjustment(**record(RazorpayDisputePayload, payload))
+
+    summary = summarise_deductions([row])
+
+    assert (summary["setl_1"].dispute_total if summary else None) == expected
