@@ -11,6 +11,7 @@ import { ExportConfirmModal } from "@/components/ExportConfirmModal";
 import { ConflictDrawer } from "@/components/ConflictDrawer";
 import { ExceptionDrawer } from "@/components/ExceptionDrawer";
 import { SettlementQaPanel } from "@/components/SettlementQaPanel";
+import { AuditChainCheck } from "@/components/AuditChainCheck";
 import { TallyExportModal } from "@/components/TallyExportModal";
 import { CheckCircle2, RotateCcw, X, AlertTriangle } from "lucide-react";
 import {
@@ -418,6 +419,8 @@ export default function DashboardPage() {
         {anchorId && <div className="text-xs text-neutral-300">Showing from cited record.
           <button onClick={() => setAnchorId(undefined)} className="ml-3 underline">Return to first records</button>
         </div>}
+        {/* Keyed by batch so one batch's verdict is never shown for another */}
+        <AuditChainCheck key={activeBatchId} batchId={activeBatchId} />
         <SummaryCards
           status={status}
           batchId={activeBatchId}
