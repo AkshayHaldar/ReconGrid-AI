@@ -85,6 +85,10 @@ def _diff_seconds(dt1: datetime | date | None, dt2: datetime | date | None) -> f
     return abs(_to_utc_timestamp(dt1) - _to_utc_timestamp(dt2))
 
 
+# Settlement IDs in a "Batched Settlement Match" note: "... payouts: setl_a (₹ 600.00) + setl_b (₹ 400.00)."
+_BATCHED_PAYOUT_ID = re.compile(r"(\S+) \(+₹")
+
+
 class _SettlementEntry:
     __slots__ = ("amount", "desc_tokens", "gross", "norm_desc", "norm_utr", "s", "settlement_id", "ts", "utr")
 
@@ -183,6 +187,11 @@ class ReconciliationEngine:
                     prior_claims.setdefault(settlement.settlement_id, []).append(claim)
                     if claim.match_status in ("MATCHED", "CONFLICT"):
                         matched_settlement_ids.add(settlement.settlement_id)
+                    if claim.match_status == "MATCHED" and claim.diagnostic_type == "BATCHED_SETTLEMENT":
+                        # The log links one payout only; the note names every payout the batch used.
+                        matched_settlement_ids.update(
+                            sid for sid in _BATCHED_PAYOUT_ID.findall(claim.diagnostic_note) if sid in settlements_by_id
+                        )
 
             recon_total_rows_processed.inc(len(bank_transactions))
             # Prioritize previously pending transactions so they match newly arrived settlements first.
@@ -508,8 +517,12 @@ class ReconciliationEngine:
                 # A retried exception only gets a new log when the new data changes its decision.
                 previous = open_exceptions.get(bank_tx.id)
                 if previous and (
-                    candidate is None
-                    or (status == "EXCEPTION" and (candidate.id, diagnostic_type, to_decimal(delta)) == previous)
+                    (candidate is None and previous[0] is None)
+                    or (
+                        candidate is not None
+                        and status == "EXCEPTION"
+                        and (candidate.id, diagnostic_type, to_decimal(delta)) == previous
+                    )
                 ):
                     continue
 

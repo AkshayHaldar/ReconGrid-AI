@@ -301,3 +301,55 @@ async def active_rows_in(db) -> dict[str, str]:
         .where(ReconciliationLog.superseded.is_(False))
     )
     return dict((await db.execute(stmt)).all())
+
+
+async def test_sync_does_not_hand_out_a_payout_used_by_a_batched_match():
+    """A batched match logs one payout, but the other payouts it used are taken too."""
+    async with webhooks.async_session_factory() as db:
+        repo = SettlementRepository(db)
+        engine = ReconciliationEngine(ReconciliationRepository(db))
+        db.add_all(
+            [
+                settlement("setl_part_a", "600.00", "UTRPARTA000001", created=OLD),
+                settlement("setl_part_b", "400.00", "UTRPARTB000001", created=OLD),
+            ]
+        )
+        rows = [bank_row("batched", "1000.00", date=OLD), bank_row("single", "600.00", date=OLD)]
+        db.add_all(rows)
+        await db.flush()
+        await engine.reconcile_batch(rows, await repo.get_all())
+        logs = (await db.scalars(select(ReconciliationLog))).all()
+        assert {(log.match_status, log.diagnostic_type) for log in logs} == {
+            ("MATCHED", "BATCHED_SETTLEMENT"),
+            ("EXCEPTION", "UNRESOLVED"),
+        }
+
+        await engine.reconcile_batch(rows, await repo.get_all(), settlement_sync=True)
+
+        assert await active_rows_in(db) == {"batched": "MATCHED", "single": "EXCEPTION"}
+        assert len((await db.scalars(select(ReconciliationLog.id))).all()) == 2
+
+
+async def test_sync_drops_the_link_when_an_exception_loses_its_settlement():
+    async with webhooks.async_session_factory() as db:
+        repo = SettlementRepository(db)
+        engine = ReconciliationEngine(ReconciliationRepository(db))
+        db.add(settlement("setl_moved", "4000.00", "UTRMOVED000001", created=OLD))
+        row = bank_row("moved", "3500.00", "UTRMOVED000001", date=OLD)
+        db.add(row)
+        await db.flush()
+        first = (await engine.reconcile_batch([row], await repo.get_all()))[0]
+        assert (first.match_status, first.rzp_settlement_id is not None) == ("EXCEPTION", True)
+
+        # Razorpay now reports this payout under another UTR, so the row has nothing to point at.
+        await repo.upsert_settlement({"settlement_id": "setl_moved", "utr": "UTRMOVED999999"})
+        await engine.reconcile_batch([row], await repo.get_all(), settlement_sync=True)
+
+        active = (await db.scalars(select(ReconciliationLog).where(ReconciliationLog.superseded.is_(False)))).all()
+        assert [(log.match_status, log.diagnostic_type, log.rzp_settlement_id) for log in active] == [
+            ("EXCEPTION", "UNRESOLVED", None)
+        ]
+
+        # Nothing changes on the next run.
+        await engine.reconcile_batch([row], await repo.get_all(), settlement_sync=True)
+        assert len((await db.scalars(select(ReconciliationLog.id))).all()) == 2
