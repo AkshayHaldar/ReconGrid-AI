@@ -265,6 +265,8 @@ class RazorpayClient:
                 bank_transactions=bank_txs,
                 settlements=all_settlements,
                 batch_id=batch_id,
+                incremental=True,
+                settlement_sync=True,
             )
             reconciliation_triggered = True
 

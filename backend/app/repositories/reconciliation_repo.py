@@ -170,6 +170,22 @@ class ReconciliationRepository:
         result = await self.session.execute(stmt)
         return {row[0]: row[1] for row in result.all()}
 
+    async def get_open_exceptions(self, batch_id: str) -> dict[str, tuple[str | None, str, Decimal]]:
+        """Active EXCEPTION rows no one has acted on: bank_tx_id -> (settlement, diagnostic, delta)."""
+        stmt = select(
+            ReconciliationLog.bank_tx_id,
+            ReconciliationLog.rzp_settlement_id,
+            ReconciliationLog.diagnostic_type,
+            ReconciliationLog.delta_amount,
+        ).where(
+            ReconciliationLog.batch_id == batch_id,
+            ReconciliationLog.superseded == False,
+            ReconciliationLog.match_status == "EXCEPTION",
+            ReconciliationLog.human_action.is_(None),
+        )
+        result = await self.session.execute(stmt)
+        return {row[0]: (row[1], row[2], to_decimal(row[3])) for row in result.all()}
+
     async def get_competing_conflict_logs(
         self,
         batch_id: str,
