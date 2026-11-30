@@ -131,3 +131,17 @@ export function formatFiscalPeriod(date?: string | Date | null): string {
 
   return `${MONTH_NAMES[month]} ${year} Close (FY ${twoDigits(startYear)}-${twoDigits(startYear + 1)})`;
 }
+
+/**
+ * Warning text for an upload whose balances do not add up, or null when there is nothing to report.
+ */
+export function formatBalanceWarning(
+  check: { is_balanced: boolean; expected_closing_balance: string; closing_balance: string } | null | undefined
+): string | null {
+  if (!check || check.is_balanced) return null;
+  return (
+    `Opening balance plus credits minus debits gives ${formatINR(check.expected_closing_balance)}, ` +
+    `but the statement closes at ${formatINR(check.closing_balance)}. ` +
+    "A transaction may be missing or may not have been read."
+  );
+}

@@ -3,12 +3,14 @@
 import csv
 import hashlib
 import re
+from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
 from app.core.logging import logger
+from app.utils.balance_check import find_balance_column, parse_balance
 from app.utils.money import (
     UnscaledPaiseAmountError,
     parse_amount_and_direction,
@@ -276,6 +278,19 @@ def compute_row_hash(
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
 
+def occurrence_row_hash(row_hash: str, seen: Counter[str]) -> str:
+    """Tells apart identical rows of one statement file by the order in which they appear.
+
+    The first occurrence keeps the plain hash, so rows stored before this rule are still recognised.
+    Later ones hash that value with their position, which stays the same when the file is uploaded again.
+    Use one ``seen`` counter per file.
+    """
+    seen[row_hash] += 1
+    if seen[row_hash] == 1:
+        return row_hash
+    return hashlib.sha256(f"{row_hash}#{seen[row_hash]}".encode()).hexdigest()
+
+
 class BankCsvParser:
     """Stream-capable bank CSV parser with preamble detection and multi-bank dialect mapping."""
 
@@ -507,6 +522,9 @@ class BankCsvParser:
                         target_indices[canon_k] = idx
                         break
 
+        balance_idx = find_balance_column(clean_header_row)
+        seen_hashes: Counter[str] = Counter()
+
         for row_idx, row_values in enumerate(reader, start=1):
             if not any(v and str(v).strip() for v in row_values if v is not None):
                 continue
@@ -568,7 +586,9 @@ class BankCsvParser:
                 if amount == Decimal("0.00"):
                     continue
 
-                row_hash = compute_row_hash(parsed_date, amount, direction, utr, description)
+                row_hash = occurrence_row_hash(
+                    compute_row_hash(parsed_date, amount, direction, utr, description), seen_hashes
+                )
 
                 seen_keys: dict[str, int] = {}
                 raw_csv_row: dict[str, Any] = {}
@@ -590,6 +610,7 @@ class BankCsvParser:
                     "direction": direction,
                     "utr": utr if utr else None,
                     "description": description,
+                    "balance": parse_balance(get_cell(balance_idx)),
                     "raw_csv_row": raw_csv_row,
                 }
             except UnscaledPaiseAmountError as ex:
