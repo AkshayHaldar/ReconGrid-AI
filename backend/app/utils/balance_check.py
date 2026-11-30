@@ -23,7 +23,8 @@ def find_balance_column(headers: Sequence[str]) -> int | None:
 
 def parse_balance(raw: str) -> Decimal | None:
     """Signed balance (Dr, minus or parentheses mean overdrawn). Unreadable cells give None, never an error."""
-    text = raw.strip().upper()
+    # "1,000.00 Dr." is read like "1,000.00 Dr"; the amount parser does not take the full stop.
+    text = re.sub(r"(DR|CR)\.$", r"\1", raw.strip().upper())
     if text in NO_BALANCE_VALUES or not any(c.isdigit() for c in text):
         return None
     try:

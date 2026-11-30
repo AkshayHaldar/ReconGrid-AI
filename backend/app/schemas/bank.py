@@ -57,5 +57,5 @@ class BankUploadResponse(BaseModel):
     duplicate_count: int
     reconciled_immediately: int
     validation_errors: list[str] = Field(default_factory=list)
-    # None when the statement has no usable balance column.
+    # None when the statement has no usable balance column (also PDFs read line by line or by OCR).
     balance_check: StatementBalanceCheck | None = None

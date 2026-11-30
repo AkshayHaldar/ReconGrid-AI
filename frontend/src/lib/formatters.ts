@@ -3,13 +3,21 @@
  */
 export function formatINR(val: string | number | null | undefined): string {
   if (val === null || val === undefined || val === "") return "₹ 0.00";
-  const num = typeof val === "string" ? parseFloat(val.replace(/,/g, "")) : val;
-  if (isNaN(num)) return "₹ 0.00";
-
-  const isNegative = num < 0;
-  const absNum = Math.abs(num);
-  const fixed = absNum.toFixed(2);
-  const [intPart, decPart] = fixed.split(".");
+  let isNegative: boolean;
+  let intPart: string;
+  let decPart: string;
+  // The API sends money as decimal strings with two places. Those are formatted digit by digit,
+  // because a JS number cannot hold the paise of very large amounts.
+  const exact = typeof val === "string" ? /^(-?)0*(\d+)\.(\d{2})$/.exec(val.trim()) : null;
+  if (exact) {
+    [, , intPart, decPart] = exact;
+    isNegative = exact[1] === "-" && /[1-9]/.test(intPart + decPart);
+  } else {
+    const num = typeof val === "string" ? parseFloat(val.replace(/,/g, "")) : val;
+    if (isNaN(num)) return "₹ 0.00";
+    isNegative = num < 0;
+    [intPart, decPart] = Math.abs(num).toFixed(2).split(".");
+  }
 
   let formattedInt = "";
   if (intPart.length <= 3) {

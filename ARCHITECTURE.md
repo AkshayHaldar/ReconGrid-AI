@@ -69,7 +69,7 @@ What it does:
 - **Normalizes** amounts to Python `Decimal(18, 2)` and cleans Indian numbering formats (e.g., `1,25,000.50` with commas and `₹` symbols).
 - **Deduplicates** per batch via a SHA-256 hash of `date|amount|direction|utr|description` — uploading the same statement twice to a batch is idempotent and safe, and the same statement can be uploaded to another batch.
 - **Keeps identical rows:** the second and later identical rows of one file get the occurrence number mixed into their hash, so two equal charges on one day are both stored.
-- **Checks balances:** when the statement has a balance column, `opening + credits - debits` is compared with the closing balance and a mismatch is returned as `balance_check` in the upload response.
+- **Checks balances:** when the statement has a balance column, `opening + credits - debits` is compared with the closing balance and a mismatch is returned as `balance_check` in the upload response. PDFs that are read line by line or by OCR have no column header to find the balance with, so they are not checked (`balance_check` is `null`).
 - **Extracts embedded UTRs:** Scans narration strings for standard 12-to-22 character alphanumeric bank reference codes.
 
 ### 2.2 Razorpay Fetcher — [`backend/app/services/razorpay_client.py`](./backend/app/services/razorpay_client.py)
