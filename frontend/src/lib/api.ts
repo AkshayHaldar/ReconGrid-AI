@@ -1,4 +1,4 @@
-import { ApiResponse, GatewayHealth, QaAskResponse, WebhookEventItem, ReconciliationRecordItem, ReconciliationStatus, TaxSchedule } from "./types";
+import { ApiResponse, GatewayHealth, QaAskResponse, WebhookEventItem, ReconciliationRecordItem, ReconciliationStatus, TaxSchedule, FeeWaterfall } from "./types";
 
 /**
  * Resolves the API base URL depending on execution environment:
@@ -82,6 +82,15 @@ export async function fetchStatus(batchId: string = "default"): Promise<Reconcil
   const res = await fetch(`${base}/reconciliation/${batchId}/status`, { cache: "no-store" });
   if (!res.ok) throw new Error("Failed to fetch reconciliation status");
   const json: ApiResponse<ReconciliationStatus> = await res.json();
+  return json.data;
+}
+
+export async function fetchWaterfall(batchId: string = "default"): Promise<FeeWaterfall> {
+  const res = await fetch(`${getApiBase()}/reconciliation/${encodeURIComponent(batchId)}/waterfall`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch fee waterfall");
+  const json: ApiResponse<FeeWaterfall> = await res.json();
   return json.data;
 }
 

@@ -421,7 +421,6 @@ export default function DashboardPage() {
         <SummaryCards
           status={status}
           batchId={activeBatchId}
-          records={records}
           activeDiagnostic={selectedDiagnostic}
           activeTab={activeTab}
           onOpenUpload={() => setIsUploadOpen(true)}

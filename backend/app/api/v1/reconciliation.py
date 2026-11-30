@@ -6,6 +6,7 @@ import json
 import re
 from dataclasses import asdict
 from datetime import date
+from decimal import Decimal
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -24,6 +25,7 @@ from app.schemas.reconciliation import (
     BatchApproveRequest,
     BatchApproveResponse,
     ConflictResolveRequest,
+    FeeWaterfallResponse,
     ReconciliationRecordItem,
     ReconciliationRecordListResponse,
     ReconciliationStatusResponse,
@@ -40,6 +42,7 @@ from app.services.tally_export import (
     build_tally_xml,
 )
 from app.services.tax_schedule import TaxSchedule, tax_schedule_csv_rows
+from app.services.waterfall import build_fee_waterfall
 from app.utils.money import to_decimal
 
 router = APIRouter(prefix="/reconciliation", tags=["Reconciliation Ledger"])
@@ -531,13 +534,29 @@ async def _all_active_logs(repo: ReconciliationRepository, batch_id: str, page_s
         page += 1
 
 
-async def _batch_tax_schedule(db: AsyncSession, batch_id: str, intra_state: bool) -> TaxSchedule:
+async def _logs_and_refund_totals(db: AsyncSession, batch_id: str) -> tuple[list, dict[str, Decimal]]:
+    """Every active log of the batch and the processed refunds of the settlements they reference."""
     logs = await _all_active_logs(ReconciliationRepository(db), batch_id)
     settlement_ids = {log.rzp_settlement.settlement_id for log in logs if log.rzp_settlement is not None}
-    refund_totals = await SettlementRepository(db).get_processed_refund_totals(settlement_ids)
+    return logs, await SettlementRepository(db).get_processed_refund_totals(settlement_ids)
+
+
+async def _batch_tax_schedule(db: AsyncSession, batch_id: str, intra_state: bool) -> TaxSchedule:
+    logs, refund_totals = await _logs_and_refund_totals(db, batch_id)
     return DiagnosticsService.calculate_batch_tax_schedule(
         batch_id, logs, intra_state=intra_state, refund_totals=refund_totals,
     )
+
+
+@router.get("/{batch_id}/waterfall", response_model=ApiResponse[FeeWaterfallResponse])
+async def get_fee_waterfall(
+    batch_id: str = "default",
+    db: AsyncSession = Depends(get_db),
+):
+    """Fee and tax waterfall over every active record of the batch, independent of ledger filters and paging."""
+    logs, refund_totals = await _logs_and_refund_totals(db, batch_id)
+    waterfall = build_fee_waterfall(batch_id, logs, refund_totals=refund_totals)
+    return ApiResponse.ok(FeeWaterfallResponse.model_validate(waterfall))
 
 
 @router.get("/{batch_id}/tax-schedule")

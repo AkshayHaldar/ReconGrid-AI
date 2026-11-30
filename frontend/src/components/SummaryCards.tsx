@@ -16,15 +16,15 @@ import {
   Info,
   Zap,
 } from "lucide-react";
-import { DiagnosticType, ReconciliationRecordItem, ReconciliationStatus } from "@/lib/types";
+import { DiagnosticType, ReconciliationStatus } from "@/lib/types";
 import { formatINR } from "@/lib/formatters";
+import { useFeeWaterfall } from "@/lib/useFeeWaterfall";
 import { FeeWaterfallBar } from "./FeeWaterfallBar";
 import { TaxScheduleCard } from "./TaxScheduleCard";
 
 interface SummaryCardsProps {
   status: ReconciliationStatus | null;
   batchId?: string;
-  records?: ReconciliationRecordItem[];
   activeDiagnostic?: DiagnosticType | "ALL" | string;
   activeTab?: string;
   onOpenUpload: () => void;
@@ -36,7 +36,6 @@ interface SummaryCardsProps {
 export const SummaryCards: React.FC<SummaryCardsProps> = ({
   status,
   batchId = "default",
-  records = [],
   activeDiagnostic = "ALL",
   activeTab = "ALL",
   onOpenUpload,
@@ -45,6 +44,8 @@ export const SummaryCards: React.FC<SummaryCardsProps> = ({
   onSelectDiagnostic,
 }) => {
   const [hoveredSegment, setHoveredSegment] = useState<string | null>(null);
+  // A reloaded status means the ledger may have changed, so it also re-fetches the waterfall.
+  const feeWaterfall = useFeeWaterfall(batchId, status?.total_records ? status : null);
 
   if (!status || status.total_records === 0) {
     return (
@@ -291,8 +292,9 @@ export const SummaryCards: React.FC<SummaryCardsProps> = ({
 
       {/* Visual Fee & Tax Waterfall Breakdown Bar for Settlement Deductions */}
       <FeeWaterfallBar
-        records={records}
-        status={status}
+        waterfall={feeWaterfall.waterfall}
+        failed={feeWaterfall.failed}
+        onRetry={feeWaterfall.retry}
         activeDiagnostic={activeDiagnostic}
         activeTab={activeTab}
         onSelectDiagnostic={onSelectDiagnostic}
