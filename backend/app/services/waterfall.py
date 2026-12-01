@@ -6,13 +6,28 @@ linked to those settlements. Rows without a settlement are reported next to it, 
 net bank inflow + unlinked bank inflow is the batch's net ingested amount. All math is Decimal.
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Literal
 
 from app.models.reconciliation_log import ReconciliationLog
 from app.services.tax_schedule import PAISE, ZERO, SettlementAmounts, settlement_amounts
 from app.utils.money import to_decimal
+
+# The dashboard's waterfall cards. Each also filters the ledger to the rows behind its count and total.
+WaterfallStage = Literal["GROSS", "MDR_FEE", "GST_TAX", "TDS_194O", "REFUNDS", "NET_CREDIT"]
+
+# Whether a card counts the rows linked to a settlement with these figures. Gross and net bank inflow
+# take every linked row, whatever its match status; a deduction takes the rows whose settlement has it.
+STAGE_ROWS: dict[WaterfallStage, Callable[[SettlementAmounts], bool]] = {
+    "GROSS": lambda amounts: True,
+    "MDR_FEE": lambda amounts: amounts.fees != ZERO,
+    "GST_TAX": lambda amounts: amounts.gst != ZERO,
+    "TDS_194O": lambda amounts: amounts.actual_tds != ZERO,
+    "REFUNDS": lambda amounts: amounts.refunds != ZERO,
+    "NET_CREDIT": lambda amounts: True,
+}
 
 
 @dataclass
@@ -113,12 +128,12 @@ def build_fee_waterfall(
             result.refund_deductions += amounts.refunds
 
         result.net_bank_inflow += signed
-        counts.gross_volume += 1
-        counts.net_bank_inflow += 1
-        counts.mdr_fees += amounts.fees != ZERO
-        counts.gst_on_fees += amounts.gst != ZERO
-        counts.tds_194o += amounts.actual_tds != ZERO
-        counts.refund_deductions += amounts.refunds != ZERO
+        counts.gross_volume += STAGE_ROWS["GROSS"](amounts)
+        counts.mdr_fees += STAGE_ROWS["MDR_FEE"](amounts)
+        counts.gst_on_fees += STAGE_ROWS["GST_TAX"](amounts)
+        counts.tds_194o += STAGE_ROWS["TDS_194O"](amounts)
+        counts.refund_deductions += STAGE_ROWS["REFUNDS"](amounts)
+        counts.net_bank_inflow += STAGE_ROWS["NET_CREDIT"](amounts)
 
     result.settlement_count = len(settlements)
     result.expected_net_inflow = (
@@ -140,3 +155,23 @@ def build_fee_waterfall(
         net_bank_inflow=_share(result.net_bank_inflow, gross),
     )
     return result
+
+
+def stage_settlement_ids(
+    stage: WaterfallStage,
+    logs: Iterable[ReconciliationLog],
+    *,
+    refund_totals: Mapping[str, Decimal] | None = None,
+) -> set[str]:
+    """DB ids of the settlements whose ledger rows make up `stage`'s count and total in the waterfall."""
+    counted = STAGE_ROWS[stage]
+    seen: set[str] = set()
+    ids: set[str] = set()
+    for log in logs:
+        setl = log.rzp_settlement
+        if setl is None or setl.id in seen:
+            continue
+        seen.add(setl.id)
+        if counted(settlement_amounts(setl, refund_totals)):
+            ids.add(setl.id)
+    return ids

@@ -1,6 +1,6 @@
 """Reconciliation repository layer for immutable logs and ledger queries."""
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -204,9 +204,12 @@ class ReconciliationRepository:
         page_size: int = 100,
         from_date: str | None = None,
         to_date: str | None = None,
+        settlement_ids: Collection[str] | None = None,
     ) -> tuple[Sequence[ReconciliationLog], int]:
         """Queries active (non-superseded) logs with filters, search, and pagination."""
-        base_query = self._filtered_logs(batch_id, status_filter, search, from_date=from_date, to_date=to_date)
+        base_query = self._filtered_logs(
+            batch_id, status_filter, search, from_date=from_date, to_date=to_date, settlement_ids=settlement_ids
+        )
 
         # Count query
         count_stmt = select(func.count()).select_from(base_query.subquery())
@@ -230,6 +233,7 @@ class ReconciliationRepository:
         settlement_id="",
         from_date=None,
         to_date=None,
+        settlement_ids: Collection[str] | None = None,
     ):
         base_query = (
             select(ReconciliationLog)
@@ -262,6 +266,9 @@ class ReconciliationRepository:
             base_query = base_query.where(ReconciliationLog.diagnostic_type == diagnostic)
         if settlement_id:
             base_query = base_query.where(ReconciliationLog.rzp_settlement_id == settlement_id)
+        if settlement_ids is not None:
+            # Rows linked to any of these settlements (a waterfall card); an empty set matches nothing.
+            base_query = base_query.where(ReconciliationLog.rzp_settlement_id.in_(sorted(settlement_ids)))
         if from_date and from_date.strip():
             try:
                 ist = ZoneInfo("Asia/Kolkata")
@@ -296,6 +303,8 @@ class ReconciliationRepository:
         settlement_id="",
         from_date=None,
         to_date=None,
+        waterfall_stage="",
+        stage_settlement_ids: Collection[str] | None = None,
     ):
         columns = {
             "date": BankTransaction.date,
@@ -308,7 +317,9 @@ class ReconciliationRepository:
             raise ValueError("Invalid pagination sort, direction or limit")
         if cursor and anchor_id:
             raise ValueError("Use either cursor or anchor_id, not both")
-        base = self._filtered_logs(batch_id, status_filter, search, diagnostic, settlement_id, from_date, to_date)
+        base = self._filtered_logs(
+            batch_id, status_filter, search, diagnostic, settlement_id, from_date, to_date, stage_settlement_ids
+        )
         scope = query_scope(
             batch_id,
             status_filter.upper(),
@@ -319,6 +330,7 @@ class ReconciliationRepository:
             settlement_id,
             from_date or "",
             to_date or "",
+            waterfall_stage,
         )
         column = columns[sort]
         position = decode_cursor(cursor, scope, sort) if cursor else None

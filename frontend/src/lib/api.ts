@@ -1,4 +1,4 @@
-import { ApiResponse, GatewayHealth, QaAskResponse, WebhookEventItem, ReconciliationRecordItem, ReconciliationStatus, TaxSchedule, FeeWaterfall } from "./types";
+import { ApiResponse, GatewayHealth, QaAskResponse, WebhookEventItem, ReconciliationRecordItem, ReconciliationStatus, TaxSchedule, FeeWaterfall, WaterfallSegmentId } from "./types";
 
 /**
  * Resolves the API base URL depending on execution environment:
@@ -28,6 +28,8 @@ export interface RecordQuery {
   sort: LedgerSort;
   direction: "asc" | "desc";
   settlementId?: string;
+  /** Only the rows behind one fee waterfall card, chosen on the server like the card's own figures. */
+  waterfallStage?: WaterfallSegmentId;
   fromDate?: string;
   toDate?: string;
   from_date?: string;
@@ -51,6 +53,7 @@ export async function fetchRecordWindow(
   if (cursor) params.set("cursor", cursor);
   if (anchorId) params.set("anchor_id", anchorId);
   if (query.settlementId) params.set("settlement_id", query.settlementId);
+  if (query.waterfallStage) params.set("waterfall_stage", query.waterfallStage);
   const fromDate = query.fromDate || query.from_date;
   const toDate = query.toDate || query.to_date;
   if (fromDate) params.set("from_date", fromDate);

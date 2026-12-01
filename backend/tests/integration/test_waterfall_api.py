@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from urllib.parse import urlencode
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -15,6 +16,15 @@ from app.models.reconciliation_log import ReconciliationLog
 START = datetime(2026, 1, 1, tzinfo=UTC)
 DEDUCTIONS = ("mdr_fees", "gst_on_fees", "tds_194o", "refund_deductions")
 AMOUNTS = ("gross_volume", *DEDUCTIONS, "expected_net_inflow", "net_bank_inflow", "variance", "unlinked_bank_inflow")
+# Dashboard card id -> the stage count it shows.
+STAGE_COUNTS = {
+    "GROSS": "gross_volume",
+    "MDR_FEE": "mdr_fees",
+    "GST_TAX": "gst_on_fees",
+    "TDS_194O": "tds_194o",
+    "REFUNDS": "refund_deductions",
+    "NET_CREDIT": "net_bank_inflow",
+}
 
 
 def _settlement(key: str, gross: str, net: str, fees: str = "0.00", tax: str = "0.00", **payload) -> RazorpaySettlement:
@@ -56,11 +66,30 @@ def _log(
     )
 
 
-async def _get(path: str) -> dict:
+async def _request(path: str):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get(f"/api/v1/reconciliation/{path}")
+        return await client.get(f"/api/v1/reconciliation/{path}")
+
+
+async def _get(path: str) -> dict:
+    response = await _request(path)
     assert response.status_code == 200, response.text
     return response.json()["data"]
+
+
+async def _stage_rows(stage: str, **params) -> dict:
+    return await _get("wf/records?" + urlencode({"limit": 200, "waterfall_stage": stage, **params}))
+
+
+def _processed_refund(refund_id: str, settlement_id: str, amount: str) -> RazorpayRefund:
+    return RazorpayRefund(
+        refund_id=refund_id,
+        payment_id=f"pay_{refund_id}",
+        settlement_id=settlement_id,
+        amount=Decimal(amount),
+        status="processed",
+        processed_at=START,
+    )
 
 
 def _money(data: dict, key: str) -> Decimal:
@@ -281,3 +310,82 @@ async def test_seeded_demo_batch_agrees_across_all_three_endpoints():
     assert waterfall["total_records"] == seeded.json()["data"]["total_bank_transactions"]
     assert _money(waterfall, "gross_volume") > 0
     assert all(isinstance(waterfall[key], str) and waterfall[key][-3] == "." for key in AMOUNTS)
+
+
+async def test_each_card_filters_the_ledger_to_the_rows_behind_its_count_and_total(db_session: AsyncSession):
+    shared = _settlement("shared", "500.00", "490.00", "10.00")
+    db_session.add_all(
+        [
+            _log(
+                "fee",
+                "975.00",
+                _settlement("fee", "1000.00", "975.00", "12.00", "3.00", tds="10.00"),
+                diagnostic_type="FEE_DEDUCTION",
+            ),
+            # Processed refunds stored for the settlement, on a row the engine called an exact match.
+            _log("refund", "953.60", _settlement("refund", "1000.00", "953.60"), diagnostic_type="EXACT_MATCH"),
+            _processed_refund("rfnd_x", "setl_refund", "46.40"),
+            # Unresolved rows still count towards gross and net bank inflow.
+            _log("c1", "490.00", shared, status="CONFLICT", diagnostic_type="FEE_DEDUCTION"),
+            _log("c2", "490.00", shared, status="CONFLICT", diagnostic_type="FEE_DEDUCTION"),
+            _log("sug", "200.00", _settlement("sug", "200.00", "200.00"), status="SUGGESTED"),
+            _log("debit", "75.00", _settlement("debit", "75.00", "75.00"), direction="DEBIT"),
+            _log("loose", "18.00", None, status="EXCEPTION"),
+        ]
+    )
+    await db_session.commit()
+
+    waterfall = await _assert_parity("wf")
+    linked = {"fee", "refund", "c1", "c2", "sug", "debit"}
+    expected = {
+        "GROSS": linked,
+        "MDR_FEE": {"fee", "c1", "c2"},
+        "GST_TAX": {"fee"},
+        "TDS_194O": {"fee"},
+        "REFUNDS": {"refund"},
+        "NET_CREDIT": linked,
+    }
+    for stage, keys in expected.items():
+        window = await _stage_rows(stage)
+        assert window["total_count"] == waterfall["stage_counts"][STAGE_COUNTS[stage]] == len(keys), stage
+        assert {row["bank_description"] for row in window["records"]} == {f"CMS {key}" for key in keys}, stage
+
+    net = await _stage_rows("NET_CREDIT")
+    signed = sum(
+        -Decimal(row["bank_amount"]) if row["bank_direction"] == "DEBIT" else Decimal(row["bank_amount"])
+        for row in net["records"]
+    )
+    assert signed == _money(waterfall, "net_bank_inflow")
+    assert {row["match_status"] for row in net["records"]} == {"MATCHED", "CONFLICT", "SUGGESTED"}
+    # What the cards used to open instead: the REFUND_ADJUSTED diagnostic and the MATCHED tab.
+    assert (await _get("wf/records?limit=200&diagnostic=REFUND_ADJUSTED"))["total_count"] == 0
+    assert (await _get("wf/records?limit=200&status=MATCHED"))["total_count"] == 3
+    # The stage narrows the other ledger filters rather than replacing them.
+    assert (await _stage_rows("MDR_FEE", status="CONFLICT"))["total_count"] == 2
+    assert (await _stage_rows("MDR_FEE", q="CMS fee"))["total_count"] == 1
+
+
+async def test_stage_filter_pages_by_stage_and_rejects_unknown_stages(db_session: AsyncSession):
+    db_session.add_all(
+        [_log(f"r{i}", "98.00", _settlement(f"r{i}", "100.00", "98.00", "2.00"), day=i) for i in range(3)]
+    )
+    await db_session.commit()
+
+    first = await _stage_rows("MDR_FEE", limit=2)
+    assert (first["total_count"], len(first["records"]), first["has_more"]) == (3, 2, True)
+    rest = await _stage_rows("MDR_FEE", limit=2, cursor=first["next_cursor"])
+    assert len(rest["records"]) == 1
+    assert {row["id"] for row in first["records"] + rest["records"]} == {
+        row["id"] for row in (await _stage_rows("GROSS"))["records"]
+    }
+    # A cursor belongs to the stage it was issued for.
+    other = await _request(
+        "wf/records?" + urlencode({"limit": 2, "waterfall_stage": "GROSS", "cursor": first["next_cursor"]})
+    )
+    assert other.status_code == 400
+
+    nothing = await _stage_rows("REFUNDS")
+    assert (nothing["total_count"], nothing["records"]) == (0, [])
+    legacy = await _get("wf/records?page=1&page_size=10&waterfall_stage=REFUNDS")
+    assert (legacy["total_count"], legacy["records"]) == (0, [])
+    assert (await _request("wf/records?limit=10&waterfall_stage=FEES")).status_code == 422

@@ -16,6 +16,7 @@ import { CheckCircle2, RotateCcw, X, AlertTriangle } from "lucide-react";
 import {
   ReconciliationRecordItem,
   ReconciliationStatus,
+  WaterfallSegmentId,
 } from "@/lib/types";
 import {
   API_BASE,
@@ -52,6 +53,7 @@ export default function DashboardPage() {
   const [status, setStatus] = useState<ReconciliationStatus | null>(null);
   const [activeTab, setActiveTabState] = useState("ALL");
   const [selectedDiagnostic, setSelectedDiagnosticState] = useState("ALL");
+  const [waterfallStage, setWaterfallStageState] = useState<WaterfallSegmentId | null>(null);
   const [searchQuery, setSearchQueryState] = useState("");
   const [selectedBank, setSelectedBankState] = useState("ALL");
   const activeBatchId = BANK_BATCH_MAP[selectedBank] ?? "default";
@@ -76,8 +78,24 @@ export default function DashboardPage() {
   const [anchorId, setAnchorId] = useState<string>();
   const [fromDate, setFromDate] = useState<string | undefined>();
   const [toDate, setToDate] = useState<string | undefined>();
-  const setActiveTab = (value: string) => { setAnchorId(undefined); setActiveTabState(value); };
-  const setSelectedDiagnostic = (value: string) => { setAnchorId(undefined); setSelectedDiagnosticState(value); };
+  // Picking a tab or diagnostic leaves the waterfall card filter, so the two never narrow each other unseen.
+  const setActiveTab = (value: string) => {
+    setAnchorId(undefined);
+    setWaterfallStageState(null);
+    setActiveTabState(value);
+  };
+  const setSelectedDiagnostic = (value: string) => {
+    setAnchorId(undefined);
+    setWaterfallStageState(null);
+    setSelectedDiagnosticState(value);
+  };
+  // A waterfall card lists exactly the rows behind its figures, so it starts from all tabs and diagnostics.
+  const setWaterfallStage = (stage: WaterfallSegmentId | null) => {
+    setAnchorId(undefined);
+    setActiveTabState("ALL");
+    setSelectedDiagnosticState("ALL");
+    setWaterfallStageState(stage);
+  };
   const setSearchQuery = (value: string) => { setAnchorId(undefined); setSearchQueryState(value); };
   const setSelectedBank = (value: string) => {
     setAnchorId(undefined);
@@ -98,8 +116,8 @@ export default function DashboardPage() {
   const query = useMemo<RecordQuery>(() => ({
     batchId: activeBatchId, status: activeTab, search: searchQuery,
     diagnostic: selectedDiagnostic, sort, direction,
-    fromDate, toDate,
-  }), [activeBatchId, activeTab, searchQuery, selectedDiagnostic, sort, direction, fromDate, toDate]);
+    fromDate, toDate, waterfallStage: waterfallStage ?? undefined,
+  }), [activeBatchId, activeTab, searchQuery, selectedDiagnostic, sort, direction, fromDate, toDate, waterfallStage]);
   const ledger = useLedgerRecords(query, anchorId);
   const { records, loading, pager } = ledger;
   const setRecords = pager.setRecords;
@@ -126,7 +144,7 @@ export default function DashboardPage() {
       const candidates = record.rzp_settlement_db_id ? await collectRecordWindows({
         // Resolving displaces claimants across the batch, including dates hidden in the ledger.
         ...query, fromDate: undefined, toDate: undefined,
-        status: "CONFLICT", search: "", diagnostic: "ALL",
+        status: "CONFLICT", search: "", diagnostic: "ALL", waterfallStage: undefined,
         settlementId: record.rzp_settlement_db_id,
       }) : [];
       if (request !== conflictRequest.current) return;
@@ -421,15 +439,14 @@ export default function DashboardPage() {
         <SummaryCards
           status={status}
           batchId={activeBatchId}
-          activeDiagnostic={selectedDiagnostic}
-          activeTab={activeTab}
+          activeStage={waterfallStage}
           onOpenUpload={() => setIsUploadOpen(true)}
           onOpenSync={() => setIsSyncOpen(true)}
           onFilterTab={(tab) => {
             setActiveTab(tab);
             setSelectedDiagnostic("ALL");
           }}
-          onSelectDiagnostic={(diag) => setSelectedDiagnostic(diag)}
+          onSelectStage={setWaterfallStage}
         />
 
         {!isEmpty && (

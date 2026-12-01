@@ -9,8 +9,8 @@ import {
   Filter,
   X,
 } from "lucide-react";
-import { DiagnosticType, FeeWaterfall, FeeWaterfallStage, WaterfallSegmentId } from "@/lib/types";
-import { buildWaterfallStages } from "@/lib/waterfall";
+import { FeeWaterfall, FeeWaterfallStage, WaterfallSegmentId } from "@/lib/types";
+import { buildWaterfallStages, stageAfterClick } from "@/lib/waterfall";
 import { formatDecimalINR } from "@/lib/formatters";
 
 interface FeeWaterfallBarProps {
@@ -18,10 +18,9 @@ interface FeeWaterfallBarProps {
   waterfall: FeeWaterfall | null;
   failed?: boolean;
   onRetry?: () => void;
-  activeDiagnostic?: DiagnosticType | "ALL" | string;
-  activeTab?: string;
-  onSelectDiagnostic?: (diagnostic: DiagnosticType | "ALL") => void;
-  onFilterTab?: (tab: string) => void;
+  /** The stage whose rows the ledger is filtered to, or null for no stage filter. */
+  activeStage?: WaterfallSegmentId | null;
+  onSelectStage?: (stage: WaterfallSegmentId | null) => void;
 }
 
 const rows = (count: number) => (count === 1 ? "1 row" : `${count} rows`);
@@ -40,10 +39,8 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
   waterfall,
   failed = false,
   onRetry,
-  activeDiagnostic = "ALL",
-  activeTab = "ALL",
-  onSelectDiagnostic,
-  onFilterTab,
+  activeStage = null,
+  onSelectStage,
 }) => {
   const [hoveredStageId, setHoveredStageId] = useState<WaterfallSegmentId | null>(null);
 
@@ -70,33 +67,12 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
 
   const stages = buildWaterfallStages(waterfall);
 
-  // Handle segment click to filter the ledger table below
+  // Filters the ledger below to the rows behind the stage's count and amount; a second click clears it.
   const handleStageClick = (stage: FeeWaterfallStage) => {
-    if (stage.id === "GROSS") {
-      onSelectDiagnostic?.("ALL");
-      onFilterTab?.("ALL");
-    } else if (stage.id === "NET_CREDIT") {
-      onSelectDiagnostic?.("ALL");
-      onFilterTab?.("MATCHED");
-    } else if (stage.diagnosticFilter) {
-      // Toggle off if already selected
-      if (activeDiagnostic === stage.diagnosticFilter) {
-        onSelectDiagnostic?.("ALL");
-      } else {
-        onSelectDiagnostic?.(stage.diagnosticFilter);
-      }
-    }
+    onSelectStage?.(stageAfterClick(activeStage, stage.id));
   };
 
-  const isStageActive = (stage: FeeWaterfallStage): boolean => {
-    if (stage.id === "GROSS") {
-      return activeDiagnostic === "ALL" && activeTab === "ALL";
-    }
-    if (stage.id === "NET_CREDIT") {
-      return activeTab === "MATCHED" && activeDiagnostic === "ALL";
-    }
-    return activeDiagnostic === stage.diagnosticFilter;
-  };
+  const isStageActive = (stage: FeeWaterfallStage): boolean => activeStage === stage.id;
 
   // Stacked bar: Net Bank Inflow first, then each deduction, sized by its share of gross.
   const stackedSlices = [stages[stages.length - 1], ...stages.slice(1, -1)].filter((s) => s.isPositive);
@@ -154,9 +130,9 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
             </div>
           )}
 
-          {activeDiagnostic !== "ALL" && (
+          {activeStage && (
             <button
-              onClick={() => onSelectDiagnostic?.("ALL")}
+              onClick={() => onSelectStage?.(null)}
               className="flex items-center gap-1 px-2 py-1 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-[10px] font-mono border border-neutral-700 transition cursor-pointer"
               title="Reset waterfall filter"
             >
@@ -182,6 +158,7 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
               onMouseLeave={() => setHoveredStageId(null)}
               role="button"
               tabIndex={0}
+              aria-pressed={active}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
@@ -264,6 +241,7 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
                 onMouseLeave={() => setHoveredStageId(null)}
                 role="button"
                 tabIndex={0}
+                aria-pressed={active}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();

@@ -42,7 +42,7 @@ from app.services.tally_export import (
     build_tally_xml,
 )
 from app.services.tax_schedule import TaxSchedule, tax_schedule_csv_rows
-from app.services.waterfall import build_fee_waterfall
+from app.services.waterfall import WaterfallStage, build_fee_waterfall, stage_settlement_ids
 from app.utils.money import to_decimal
 
 router = APIRouter(prefix="/reconciliation", tags=["Reconciliation Ledger"])
@@ -163,6 +163,9 @@ async def get_reconciliation_records(
     to_date: str | None = Query(
         default=None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="Filter to date (YYYY-MM-DD) in IST"
     ),
+    waterfall_stage: WaterfallStage | None = Query(
+        default=None, description="Only the rows behind one card of the batch's fee waterfall (its count and total)"
+    ),
     db: AsyncSession = Depends(get_db),
 ):
     """Returns filtered, paginated reconciliation records for the ledger table."""
@@ -175,6 +178,11 @@ async def get_reconciliation_records(
                 raise HTTPException(status_code=400, detail="Invalid calendar date; use YYYY-MM-DD.") from exc
     if from_date and to_date and from_date > to_date:
         raise HTTPException(status_code=400, detail="Start date must not be after end date.")
+    stage_settlements = None
+    if waterfall_stage is not None:
+        # The same full-batch reading the waterfall endpoint counts from, so the rows match its figures.
+        batch_logs, refund_totals = await _logs_and_refund_totals(db, batch_id)
+        stage_settlements = stage_settlement_ids(waterfall_stage, batch_logs, refund_totals=refund_totals)
     repo = ReconciliationRepository(db)
     next_cursor, has_more = None, False
     if limit is not None or cursor is not None or anchor_id is not None:
@@ -192,6 +200,8 @@ async def get_reconciliation_records(
                 settlement_id,
                 from_date,
                 to_date,
+                waterfall_stage=waterfall_stage or "",
+                stage_settlement_ids=stage_settlements,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -206,6 +216,7 @@ async def get_reconciliation_records(
             page_size=page_size,
             from_date=from_date,
             to_date=to_date,
+            settlement_ids=stage_settlements,
         )
     records = [_map_log_to_item(l) for l in logs]
 

@@ -135,9 +135,8 @@ export interface FeeWaterfallStage {
   shareOfGross: string;
   /** Above zero, so the stage gets a slice of the stacked bar. */
   isPositive: boolean;
+  /** Ledger rows behind the amount; clicking the stage filters the ledger to exactly these rows. */
   transactionCount: number;
-  diagnosticFilter: DiagnosticType | "ALL" | null;
-  statusTabFilter: MatchStatus | "ALL" | null;
   color: {
     bg: string;
     border: string;

@@ -31,7 +31,7 @@ const { FeeWaterfallBar } = load("components/FeeWaterfallBar.tsx", {
   "@/lib/formatters": formatters,
 });
 const { formatDecimalINR } = formatters;
-const { buildWaterfallStages } = waterfallLib;
+const { buildWaterfallStages, stageAfterClick } = waterfallLib;
 
 // Figures a double cannot hold, so any pass through a JS number would change the digits.
 const SERVER = {
@@ -104,17 +104,6 @@ test("stages carry the server's strings and counts in waterfall order", () => {
     ]
   );
   assert.deepEqual(
-    stages.map((s) => [s.diagnosticFilter, s.statusTabFilter]),
-    [
-      ["ALL", "ALL"],
-      ["FEE_DEDUCTION", null],
-      ["FEE_DEDUCTION", null],
-      ["TDS_194O_DEDUCTION", null],
-      ["REFUND_ADJUSTED", null],
-      ["ALL", "MATCHED"],
-    ]
-  );
-  assert.deepEqual(
     stages.filter((s) => s.isPositive).map((s) => s.id),
     ["GROSS", "MDR_FEE", "GST_TAX", "TDS_194O", "NET_CREDIT"]
   );
@@ -157,6 +146,31 @@ test("the badge follows the server: over, unresolved, or in balance", () => {
   );
 });
 
+// Card titles and bar labels of the elements marked as the active filter.
+const pressed = (html) =>
+  [...html.matchAll(/aria-pressed="true"[^>]*?(?:title|aria-label)="([^":]+)/g)].map((match) => match[1]);
+
+test("a stage click selects that stage's rows, a second click clears it", () => {
+  assert.equal(stageAfterClick(null, "REFUNDS"), "REFUNDS");
+  assert.equal(stageAfterClick("MDR_FEE", "REFUNDS"), "REFUNDS");
+  assert.equal(stageAfterClick("REFUNDS", "REFUNDS"), null);
+  assert.equal(stageAfterClick(null, "NET_CREDIT"), "NET_CREDIT");
+});
+
+test("only the selected stage is marked active and the filter can be reset", () => {
+  const idle = render({ waterfall: SERVER });
+  assert.deepEqual(pressed(idle), []);
+  assert.doesNotMatch(idle, /Reset Filter/);
+
+  // Net inflow is marked on its card and on its slice of the bar.
+  const net = render({ waterfall: SERVER, activeStage: "NET_CREDIT" });
+  assert.deepEqual(pressed(net), ["Net Bank Inflow", "Net Bank Inflow"]);
+  assert.match(net, /Reset Filter/);
+
+  // A zero refund total has no bar slice, only the card.
+  assert.deepEqual(pressed(render({ waterfall: SERVER, activeStage: "REFUNDS" })), ["Refund Deductions"]);
+});
+
 test("loading, failure and empty batches show no figures", () => {
   assert.match(render({ waterfall: null }), /Loading fee &amp; tax waterfall/);
   const failed = render({ waterfall: null, failed: true });
@@ -190,6 +204,29 @@ test("fetchWaterfall asks for the whole batch with no ledger filters", async () 
 
   assert.deepEqual(await api.fetchWaterfall("hdfc bank"), SERVER);
   assert.deepEqual(urls, ["/api/v1/reconciliation/hdfc%20bank/waterfall"]);
+});
+
+test("fetchRecordWindow passes the stage to the server, which picks the rows", async () => {
+  const urls = [];
+  const api = load("lib/api.ts", {}, {
+    process: { env: {} },
+    window: {},
+    fetch: async (url) => {
+      urls.push(url);
+      return Response.json({ data: { records: [], total_count: 0, next_cursor: null, has_more: false } });
+    },
+  });
+  const query = { batchId: "hdfc", status: "ALL", search: "", diagnostic: "ALL", sort: "date", direction: "desc" };
+
+  await api.fetchRecordWindow({ ...query, waterfallStage: "REFUNDS" });
+  await api.fetchRecordWindow(query);
+
+  const [staged, plain] = urls.map((url) => new URL(url, "http://local").searchParams);
+  assert.deepEqual(
+    [staged.get("waterfall_stage"), staged.get("status"), staged.get("diagnostic")],
+    ["REFUNDS", "ALL", "ALL"]
+  );
+  assert.equal(plain.has("waterfall_stage"), false);
 });
 
 test("fetchWaterfall rejects on an error response", async () => {
