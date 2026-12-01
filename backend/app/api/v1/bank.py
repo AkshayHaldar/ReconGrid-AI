@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.repositories.bank_repo import BankRepository
 from app.schemas.bank import BankTransactionResponse, BankUploadResponse
@@ -12,8 +13,8 @@ from app.utils.pdf_parser import BANK_PASSWORD_FORMATS
 
 router = APIRouter(prefix="/bank", tags=["Bank Transactions"])
 
-ALLOWED_EXTENSIONS = {".csv", ".pdf", ".xls", ".xlsx"}
-MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024  # 15 MB
+ALLOWED_EXTENSIONS = {".csv", ".pdf"}
+MAX_FILE_SIZE_BYTES = settings.MAX_CSV_UPLOAD_MB * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
@@ -24,13 +25,17 @@ async def validate_upload_file(file: UploadFile, request: Request | None = None)
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail=f"Unsupported file type '{ext or 'unknown'}'. Only .csv, .pdf, .xls, and .xlsx files are accepted.",
+            detail=f"Unsupported file type '{ext or 'unknown'}'. Only .csv and .pdf files are accepted.",
         )
+
+    size_limit_msg = (
+        f"File size exceeds the {settings.MAX_CSV_UPLOAD_MB} MB limit. Please split the statement or contact support."
+    )
 
     if file.size is not None and file.size > MAX_FILE_SIZE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="File size exceeds the 15 MB limit. Please split the statement or contact support.",
+            detail=size_limit_msg,
         )
 
     content_length = file.headers.get("content-length")
@@ -39,7 +44,7 @@ async def validate_upload_file(file: UploadFile, request: Request | None = None)
             if int(content_length) > MAX_FILE_SIZE_BYTES:
                 raise HTTPException(
                     status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail="File size exceeds the 15 MB limit. Please split the statement or contact support.",
+                    detail=size_limit_msg,
                 )
         except ValueError:
             pass
@@ -52,7 +57,7 @@ async def validate_upload_file(file: UploadFile, request: Request | None = None)
                 if int(req_content_length) > MAX_FILE_SIZE_BYTES + 64 * 1024:
                     raise HTTPException(
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail="File size exceeds the 15 MB limit. Please split the statement or contact support.",
+                        detail=size_limit_msg,
                     )
             except ValueError:
                 pass
@@ -67,7 +72,7 @@ async def validate_upload_file(file: UploadFile, request: Request | None = None)
             await file.seek(0)
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail="File size exceeds the 15 MB limit. Please split the statement or contact support.",
+                detail=size_limit_msg,
             )
 
     await file.seek(0)

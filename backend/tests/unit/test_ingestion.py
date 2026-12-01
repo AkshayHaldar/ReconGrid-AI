@@ -6,22 +6,28 @@ import pytest
 from fastapi import HTTPException, UploadFile, status
 
 from app.api.v1.bank import validate_upload_file
+from app.core.config import settings
 
 
 @pytest.mark.asyncio
 async def test_upload_file_rejected_invalid_extension():
-    """Verify that uploading a file with an unsupported extension (e.g. .exe) raises HTTP 415."""
-    file = UploadFile(
-        filename="malicious.exe",
-        file=io.BytesIO(b"MZ\x90\x00executable content"),
-        headers={"content-type": "application/x-msdownload"},
-    )
+    """Verify that uploading a file with an unsupported extension (e.g. .exe, .xls, .xlsx) raises HTTP 415."""
+    for bad_name, content_type in [
+        ("malicious.exe", "application/x-msdownload"),
+        ("statement.xls", "application/vnd.ms-excel"),
+        ("statement.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ]:
+        file = UploadFile(
+            filename=bad_name,
+            file=io.BytesIO(b"unsupported content"),
+            headers={"content-type": content_type},
+        )
 
-    with pytest.raises(HTTPException) as exc_info:
-        await validate_upload_file(file)
+        with pytest.raises(HTTPException) as exc_info:
+            await validate_upload_file(file)
 
-    assert exc_info.value.status_code == status.HTTP_415_UNSUPPORTED_MEDIA_TYPE
-    assert "Only .csv, .pdf, .xls, and .xlsx files are accepted" in exc_info.value.detail
+        assert exc_info.value.status_code == status.HTTP_415_UNSUPPORTED_MEDIA_TYPE
+        assert "Only .csv and .pdf files are accepted" in exc_info.value.detail
 
 
 @pytest.mark.asyncio
@@ -91,11 +97,24 @@ async def test_upload_file_rejected_oversized_chunked_stream():
 
 @pytest.mark.asyncio
 async def test_upload_file_valid_extensions():
-    """Verify that valid extensions (.csv, .pdf, .xls, .xlsx) pass validation."""
-    for valid_name in ["statement.csv", "statement.pdf", "statement.xls", "statement.xlsx"]:
+    """Verify that valid extensions (.csv, .pdf) pass validation."""
+    for valid_name in ["statement.csv", "statement.pdf"]:
         file = UploadFile(
             filename=valid_name,
             file=io.BytesIO(b"sample content"),
             headers={"content-type": "text/plain"},
         )
         await validate_upload_file(file)
+
+
+@pytest.mark.asyncio
+async def test_upload_limit_matches_ingestion_settings():
+    """Verify that upload validation and ingestion share the 15 MB limit."""
+    assert settings.MAX_CSV_UPLOAD_MB == 15
+    twelve_mb = 12 * 1024 * 1024
+    file = UploadFile(
+        filename="statement.csv",
+        file=io.BytesIO(b"a" * twelve_mb),
+        headers={"content-type": "text/csv"},
+    )
+    await validate_upload_file(file)
