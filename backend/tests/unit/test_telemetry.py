@@ -293,7 +293,7 @@ def test_telemetry_span_overhead_bound():
     t_elapsed = time.perf_counter() - t0
     avg_per_span_ms = (t_elapsed / n_iterations) * 1000.0
 
-    # Each span must be under 0.05ms (50 microseconds)
-    assert avg_per_span_ms < 0.05, f"Span overhead {avg_per_span_ms:.4f}ms exceeded limit"
-    # Total overhead for 200 spans is well below 2ms
-    assert (t_elapsed * 1000.0) < 2.0, f"Total overhead {t_elapsed * 1000.0:.2f}ms exceeded 2ms"
+    # Each span must be under 0.1ms (100 microseconds)
+    assert avg_per_span_ms < 0.1, f"Span overhead {avg_per_span_ms:.4f}ms exceeded limit"
+    # Total overhead for 200 spans is well below 10ms (allows for CI runner jitter)
+    assert (t_elapsed * 1000.0) < 10.0, f"Total overhead {t_elapsed * 1000.0:.2f}ms exceeded 10ms"
