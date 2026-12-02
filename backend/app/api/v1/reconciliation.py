@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import async_session_factory, get_db
 from app.core.locks import lock_batch
+from app.core.security import resolve_secret
 from app.models.reconciliation_log import ReconciliationLog
 from app.repositories.reconciliation_repo import ReconciliationRepository, StaleDecisionError
 from app.repositories.settlement_repo import SettlementRepository
@@ -133,7 +134,7 @@ async def export_audit_certificate(
 ):
     """Downloads a JSON Audit Compliance Certificate for the batch (HMAC-signed when AUDIT_SIGNING_KEY is set)."""
     result = await verify_batch_audit_chain(ReconciliationRepository(db), batch_id)
-    certificate = build_audit_certificate(batch_id, result, settings.AUDIT_SIGNING_KEY)
+    certificate = build_audit_certificate(batch_id, result, resolve_secret(settings.AUDIT_SIGNING_KEY))
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", batch_id)
     return Response(
         content=json.dumps(certificate, indent=2),

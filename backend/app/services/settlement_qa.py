@@ -13,6 +13,7 @@ import httpx
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.core.security import resolve_secret
 from app.models.reconciliation_log import ReconciliationLog
 from app.repositories.qa_repo import QaRepository
 from app.schemas.qa import QaAskResponse
@@ -37,7 +38,7 @@ def _is_llm_configured() -> bool:
     provider = _normalized_llm_provider()
     if provider in _LOCAL_LLM_PROVIDERS:
         return bool((settings.LLM_BASE_URL or "").strip() or _DEFAULT_LOCAL_LLM_BASE_URLS.get(provider))
-    return bool((settings.LLM_API_KEY or "").strip())
+    return bool(resolve_secret(settings.LLM_API_KEY or "").strip())
 
 
 def _resolve_openai_compat_base_url() -> str:
@@ -994,12 +995,13 @@ class SettlementQaAgent:
     ) -> str:
         """Send chat completion request to OpenAI-compatible (cloud or Ollama/vLLM) or Anthropic endpoint."""
         provider = _normalized_llm_provider()
+        llm_api_key = resolve_secret(settings.LLM_API_KEY or "")
         async with httpx.AsyncClient(timeout=15.0) as client:
             if provider in _OPENAI_COMPAT_PROVIDERS or (provider != "anthropic" and settings.LLM_BASE_URL):
                 url = f"{_resolve_openai_compat_base_url()}/chat/completions"
                 headers = {"Content-Type": "application/json"}
-                if settings.LLM_API_KEY:
-                    headers["Authorization"] = f"Bearer {settings.LLM_API_KEY}"
+                if llm_api_key:
+                    headers["Authorization"] = f"Bearer {llm_api_key}"
                 resp = await client.post(
                     url,
                     headers=headers,
@@ -1018,7 +1020,7 @@ class SettlementQaAgent:
             resp = await client.post(
                 "https://api.anthropic.com/v1/messages",
                 headers={
-                    "x-api-key": settings.LLM_API_KEY,
+                    "x-api-key": llm_api_key,
                     "anthropic-version": "2023-06-01",
                     "content-type": "application/json",
                 },
