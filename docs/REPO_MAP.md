@@ -105,6 +105,12 @@ All frontend API calls are routed to `http://localhost:8000/api/v1` via `fronten
 | `POST` | `/reconciliation/records/{record_id}/revert` | Revert human approval or denial | Body: `ActionRequest` (optional note) | `ApiResponse[ReconciliationRecordItem]` |
 | `POST` | `/reconciliation/records/{record_id}/resolve-conflict` | Resolve or dismiss a multi-candidate conflict | Body: `ConflictResolveRequest` (`chosen_settlement_id`, optional `note`) | `ApiResponse[ReconciliationRecordItem]` |
 | `POST` | `/reconciliation/{batch_id}/batch-approve` | Approve high-confidence suggestions | Body: `BatchApproveRequest` (`min_confidence`) | `ApiResponse[BatchApproveResponse]` |
+| `POST` | `/bank/upload` | Ingest bank statement CSV/PDF | `FormData` (`file`, `batch_id`, `password`) | `BankUploadResponse` |
+| `GET` | `/bank/password-hints` | Bank password formula cheat sheet | None | `BankPasswordHint[]` |
+| `POST` | `/razorpay/sync` | Trigger REST sync & auto-matching | `count?: number` | `RazorpaySyncResponse` |
+| `POST` | `/demo/seed` | Seed 60 golden test records | `count?: number` | `SeedDemoResponse` |
+| `POST` | `/qa/ask` | Ask Q&A agent with numeric guardrail | `{ query: string, context_record_id?: string, history?: [...] }` | `QaAskResponse` |
+| `GET` | `/qa/history` | Audit log of past Q&A queries | `limit?: number` | `QaHistoryItem[]` |
 | `GET` | `/reconciliation/{batch_id}/export` | Download complete audit ledger | Path: `batch_id` | CSV file |
 | `GET` | `/reconciliation/{batch_id}/export-xlsx` | Download styled workbook | Path: `batch_id` | XLSX file |
 | `GET` | `/reconciliation/{batch_id}/export-tally-xml` | Download Tally journal vouchers | Path: `batch_id`; query: `bank_ledger`, `charges_ledger`, `gst_ledger`, `clearing_ledger` | XML file |
