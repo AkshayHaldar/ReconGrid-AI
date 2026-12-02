@@ -10,12 +10,13 @@ import io
 from pathlib import Path
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main import app
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.utils.money import to_decimal
+from tests.api_client import authenticated_client
 
 
 @pytest.mark.asyncio
@@ -111,7 +112,7 @@ async def test_bank_statement_messy_fixture_e2e(db_session: AsyncSession):
     await db_session.commit()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         # Read raw fixture file (with preamble and dirty rows)
         with open(fixture_path, "rb") as f:
             raw_bytes = f.read()
@@ -164,7 +165,7 @@ async def test_bank_statement_messy_fixture_e2e(db_session: AsyncSession):
 async def test_corrupted_file_all_invalid_rows_returns_actionable_400(db_session: AsyncSession):
     """Verifies that an upload where every row is corrupted returns an actionable 400 bad request, not 500."""
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         bad_csv = (
             "Date,Narration,Amount\n"
             "01-08-2026,Corrupted 1,BAD_AMOUNT_VAL\n"

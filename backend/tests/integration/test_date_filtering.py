@@ -3,16 +3,17 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 
 from app.main import app
 from app.models.bank_transaction import BankTransaction
 from app.models.reconciliation_log import ReconciliationLog
+from tests.api_client import authenticated_client
 
 
 @pytest.fixture
 async def client():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
 
 

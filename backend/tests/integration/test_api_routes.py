@@ -3,16 +3,18 @@
 import io
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main import app
+from app.models.reconciliation_log import ReconciliationLog
+from tests.api_client import authenticated_client
 
 
 @pytest.mark.asyncio
 async def test_bank_upload_and_transactions_flow(db_session: AsyncSession):
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         # 1. Upload sample CSV
         csv_content = (
             "Date,Chq/Ref No.,Narration,Deposit Amt.,Withdrawal Amt.\n"
@@ -37,7 +39,7 @@ async def test_bank_upload_and_transactions_flow(db_session: AsyncSession):
 @pytest.mark.asyncio
 async def test_razorpay_sync_and_list_endpoints(db_session: AsyncSession):
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         # 1. Sync settlements
         sync_resp = await client.post(
             "/api/v1/razorpay/sync?batch_id=api_test_batch",
@@ -57,7 +59,7 @@ async def test_razorpay_sync_and_list_endpoints(db_session: AsyncSession):
 @pytest.mark.asyncio
 async def test_reconciliation_status_records_and_actions(db_session: AsyncSession):
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         # Seed test batch
         await client.post("/api/v1/demo/seed?count=15")
 
@@ -84,6 +86,11 @@ async def test_reconciliation_status_records_and_actions(db_session: AsyncSessio
         )
         assert appr_resp.status_code == 200
         assert appr_resp.json()["data"]["match_status"] == "MATCHED"
+        approved_log = await db_session.get(ReconciliationLog, rec_id)
+        assert approved_log is not None
+        await db_session.refresh(approved_log)
+        assert approved_log.actor_id == "test:admin"
+        assert approved_log.acted_at is not None
 
         rev_appr_resp = await client.post(
             f"/api/v1/reconciliation/records/{rec_id}/revert",
@@ -92,6 +99,12 @@ async def test_reconciliation_status_records_and_actions(db_session: AsyncSessio
         assert rev_appr_resp.status_code == 200
         assert rev_appr_resp.json()["data"]["match_status"] == "SUGGESTED"
         assert rev_appr_resp.json()["data"]["human_action"] is None
+        reverted_log = await db_session.get(ReconciliationLog, rec_id)
+        assert reverted_log is not None
+        await db_session.refresh(reverted_log)
+        assert reverted_log.actor_id == "test:admin"
+        assert reverted_log.acted_at is not None
+        assert reverted_log.human_action is None
 
         # 4. Deny action & revert back to SUGGESTED
         deny_resp = await client.post(
@@ -100,6 +113,11 @@ async def test_reconciliation_status_records_and_actions(db_session: AsyncSessio
         )
         assert deny_resp.status_code == 200
         assert deny_resp.json()["data"]["match_status"] == "EXCEPTION"
+        denied_log = await db_session.get(ReconciliationLog, rec_id)
+        assert denied_log is not None
+        await db_session.refresh(denied_log)
+        assert denied_log.actor_id == "test:admin"
+        assert denied_log.acted_at is not None
 
         rev_deny_resp = await client.post(
             f"/api/v1/reconciliation/records/{rec_id}/revert",
@@ -146,7 +164,7 @@ async def test_reconciliation_status_records_and_actions(db_session: AsyncSessio
 @pytest.mark.asyncio
 async def test_conflict_locking_and_competing_resolution_flow(db_session: AsyncSession):
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         # 1. Seed demo settlements first so settlements exist in DB
         await client.post("/api/v1/demo/seed?count=15")
 
@@ -178,6 +196,11 @@ async def test_conflict_locking_and_competing_resolution_flow(db_session: AsyncS
         resolved_a = res_resp.json()["data"]
         assert resolved_a["match_status"] == "MATCHED"
         assert resolved_a["human_action"] == "RESOLVED"
+        resolved_log = await db_session.get(ReconciliationLog, rec_a["id"])
+        assert resolved_log is not None
+        await db_session.refresh(resolved_log)
+        assert resolved_log.actor_id == "test:admin"
+        assert resolved_log.acted_at is not None
 
         # 5. Check rec_b: it must be automatically transitioned to EXCEPTION (unlinked)
         resp_all = await client.get("/api/v1/reconciliation/conflict_test_batch/records?status=ALL")
@@ -186,6 +209,11 @@ async def test_conflict_locking_and_competing_resolution_flow(db_session: AsyncS
         assert updated_b["match_status"] == "EXCEPTION"
         assert updated_b["human_action"] == "AUTO_DISPLACED"
         assert updated_b["rzp_settlement_db_id"] is None
+        displaced_log = await db_session.get(ReconciliationLog, rec_b["id"])
+        assert displaced_log is not None
+        await db_session.refresh(displaced_log)
+        assert displaced_log.actor_id == "test:admin"
+        assert displaced_log.acted_at is not None
 
         # 6. Test dismissing a conflict as EXCEPTION
         dismiss_csv = (
@@ -205,12 +233,17 @@ async def test_conflict_locking_and_competing_resolution_flow(db_session: AsyncS
         assert dis_resp.json()["data"]["match_status"] == "EXCEPTION"
         assert dis_resp.json()["data"]["human_action"] == "DISMISSED"
         assert dis_resp.json()["data"]["rzp_settlement_db_id"] is None
+        dismissed_log = await db_session.get(ReconciliationLog, dismiss_target["id"])
+        assert dismissed_log is not None
+        await db_session.refresh(dismissed_log)
+        assert dismissed_log.actor_id == "test:admin"
+        assert dismissed_log.acted_at is not None
 
 
 @pytest.mark.asyncio
 async def test_qa_and_demo_endpoints(db_session: AsyncSession):
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         # Seed batch first
         await client.post("/api/v1/demo/seed?count=15")
 

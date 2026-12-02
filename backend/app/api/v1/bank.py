@@ -4,6 +4,7 @@
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import require_roles
 from app.core.database import get_db
 from app.repositories.bank_repo import BankRepository
 from app.schemas.bank import BankTransactionResponse, BankUploadResponse
@@ -14,7 +15,11 @@ from app.utils.pdf_parser import BANK_PASSWORD_FORMATS
 router = APIRouter(prefix="/bank", tags=["Bank Transactions"])
 
 
-@router.post("/upload", response_model=ApiResponse[BankUploadResponse])
+@router.post(
+    "/upload",
+    response_model=ApiResponse[BankUploadResponse],
+    dependencies=[Depends(require_roles("ADMIN", "CA_REVIEWER"))],
+)
 async def upload_bank_statement(
     file: UploadFile = File(...),
     batch_id: str = Form(default="default"),

@@ -10,6 +10,11 @@ from sqlalchemy import Row, and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.attribution import (
+    append_actor_attribution,
+    request_idempotency_key,
+    require_current_signing_key,
+)
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationLog, audit_columns, row_matches_seal
@@ -80,8 +85,29 @@ class ReconciliationRepository:
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def batch_approve_suggestions(self, batch_id: str, min_confidence: float) -> int:
+    async def get_by_id_for_mutation(self, log_id: str) -> ReconciliationLog | None:
+        stmt = (
+            select(ReconciliationLog)
+            .options(
+                selectinload(ReconciliationLog.bank_transaction),
+                selectinload(ReconciliationLog.rzp_settlement),
+            )
+            .where(ReconciliationLog.id == log_id)
+            .with_for_update()
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def batch_approve_suggestions(
+        self,
+        batch_id: str,
+        min_confidence: float,
+        *,
+        actor_id: str,
+        acted_at: datetime,
+    ) -> int:
         """Approve eligible active suggestions with one atomic conditional UPDATE."""
+        require_current_signing_key()
         suffix = f" [Batch Approved >= {min_confidence * 100:g}% by CA]"
         conditions = (
             ReconciliationLog.batch_id == batch_id,
@@ -90,7 +116,7 @@ class ReconciliationRepository:
             ReconciliationLog.superseded == False,
         )
         # The bulk UPDATE bypasses the ORM, so note which rows still match their seal before it runs.
-        # Only those are re-sealed afterwards; a row edited with plain SQL keeps its old hash and stays flagged.
+        # Only intact rows are re-sealed; every changed row still receives attribution.
         intact_ids: set[str] = set()
         before = await self.session.stream(
             select(*audit_columns()).where(*conditions).execution_options(yield_per=CHAIN_STREAM_CHUNK)
@@ -108,21 +134,41 @@ class ReconciliationRepository:
             .values(
                 match_status="MATCHED",
                 human_action="APPROVED",
+                actor_id=actor_id,
+                acted_at=acted_at,
                 diagnostic_note=func.coalesce(ReconciliationLog.diagnostic_note, "") + suffix,
             )
             .returning(ReconciliationLog.id)
         )
         result = await self.session.execute(stmt)
         approved_ids = list(result.scalars().all())
-        to_seal = [log_id for log_id in approved_ids if log_id in intact_ids]
-        for start in range(0, len(to_seal), 500):
+        for start in range(0, len(approved_ids), 500):
             touched = await self.session.execute(
                 select(ReconciliationLog)
-                .where(ReconciliationLog.id.in_(to_seal[start : start + 500]))
+                .where(ReconciliationLog.id.in_(approved_ids[start : start + 500]))
                 .execution_options(populate_existing=True)
             )
             for log in touched.scalars():
-                log.seal()
+                if log.id in intact_ids:
+                    log.seal()
+                idempotency_key = request_idempotency_key(
+                    "batch-approve",
+                    {
+                        "batch_id": batch_id,
+                        "actor_id": actor_id,
+                        "min_confidence": repr(min_confidence),
+                        "reconciliation_log_id": log.id,
+                    },
+                    None,
+                )
+                await append_actor_attribution(
+                    self.session,
+                    log=log,
+                    action="BATCH_APPROVED",
+                    actor_id=actor_id,
+                    acted_at=acted_at,
+                    idempotency_key=idempotency_key,
+                )
             await self.session.flush()
         return len(approved_ids)
 
@@ -189,6 +235,8 @@ class ReconciliationRepository:
                 ReconciliationLog.match_status == "CONFLICT",
                 ReconciliationLog.superseded == False,
             )
+            .order_by(ReconciliationLog.id)
+            .with_for_update()
         )
         if exclude_log_id:
             stmt = stmt.where(ReconciliationLog.id != exclude_log_id)

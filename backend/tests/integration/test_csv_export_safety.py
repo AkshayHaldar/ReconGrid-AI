@@ -6,12 +6,13 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 
 from app.main import app
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationLog
+from tests.api_client import authenticated_client
 
 
 @pytest.mark.parametrize(
@@ -53,7 +54,7 @@ async def test_export_neutralizes_text_cells_but_preserves_amounts(db_session, t
     db_session.add(log)
     await db_session.commit()
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/api/v1/reconciliation/csv-safety/export")
     assert response.status_code == 200
     rows = list(csv.DictReader(io.StringIO(response.text, newline="")))

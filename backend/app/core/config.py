@@ -2,13 +2,42 @@
 
 import base64
 import binascii
+import re
 from decimal import Decimal
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.secret_format import sealed_blob
+
+Role = Literal["ADMIN", "CA_REVIEWER", "READ_ONLY_AUDITOR"]
+_SIGNING_KEY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SECRET_VALUE_RE = re.compile(r"^[A-Za-z0-9._~+/\-]+=*$")
+
+
+class ApiCredential(BaseModel):
+    """Digest and principal mapping for one configured API bearer credential."""
+
+    token_sha256: str
+    user_id: str
+    role: Role
+
+    @field_validator("token_sha256")
+    @classmethod
+    def validate_token_digest(cls, value: str) -> str:
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", value):
+            raise ValueError("token_sha256 must be a 64-character SHA-256 hex digest.")
+        return value.lower()
+
+    @field_validator("user_id")
+    @classmethod
+    def validate_user_id(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("user_id must not be empty.")
+        return value
 
 
 class Settings(BaseSettings):
@@ -26,6 +55,15 @@ class Settings(BaseSettings):
     ENCRYPTION_MASTER_KEY: str = ""
     # HMAC key used to sign Audit Compliance Certificates. Empty means certificates carry a content hash only.
     AUDIT_SIGNING_KEY: str = ""
+    # Dedicated actor-attribution keyring. Keep historical values available for verification.
+    ATTRIBUTION_SIGNING_KEY_ID: str = "attribution-primary"
+    ATTRIBUTION_SIGNING_KEYRING_JSON: dict[str, str] = Field(default_factory=dict)
+    # Archive signing has its own keyring and must never reuse an attribution or certificate key.
+    ATTRIBUTION_ARCHIVE_SIGNING_KEY_ID: str = "archive-primary"
+    ATTRIBUTION_ARCHIVE_SIGNING_KEYRING_JSON: dict[str, str] = Field(default_factory=dict)
+    ATTRIBUTION_ARCHIVE_URL: str = ""
+    ATTRIBUTION_ARCHIVE_ALLOWED_HOSTS: list[str] = Field(default_factory=list)
+    ATTRIBUTION_ARCHIVE_AUTH_TOKEN: str = ""
 
     # Database: Defaults to SQLite for zero-friction local run/tests, easily points to PostgreSQL
     DATABASE_URL: str = "sqlite+aiosqlite:///./recongrid.db"
@@ -67,6 +105,12 @@ class Settings(BaseSettings):
     IS_TEST_MODE: bool = False
     ENABLE_DEMO: bool = False
 
+    # API Authentication
+    API_CREDENTIALS_JSON: list[ApiCredential] = Field(default_factory=list)
+    AUTH_DEV_BYPASS: bool = False
+    AUTH_DEV_USER_ID: str = ""
+    AUTH_DEV_ROLE: Role | None = None
+
     # Observability & Metrics Configuration
     METRICS_BEARER_TOKEN: str = ""
     METRICS_INTERNAL_IPS: list[str] = [
@@ -78,6 +122,52 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_invariants(self) -> "Settings":
         """Enforces Issue 06 & Issue 08 acceptance criteria for production environments."""
+        token_digests = [credential.token_sha256 for credential in self.API_CREDENTIALS_JSON]
+        if len(token_digests) != len(set(token_digests)):
+            raise ValueError("API_CREDENTIALS_JSON must not contain duplicate token_sha256 values.")
+
+        roles_by_user: dict[str, Role] = {}
+        for credential in self.API_CREDENTIALS_JSON:
+            previous_role = roles_by_user.setdefault(credential.user_id, credential.role)
+            if previous_role != credential.role:
+                raise ValueError("All API credentials for a user_id must have the same role.")
+
+        if self.AUTH_DEV_BYPASS:
+            if self.ENV != "development":
+                raise ValueError("AUTH_DEV_BYPASS may only be enabled when ENV=development.")
+            if not self.AUTH_DEV_USER_ID.strip() or self.AUTH_DEV_ROLE is None:
+                raise ValueError("AUTH_DEV_USER_ID and AUTH_DEV_ROLE are required when AUTH_DEV_BYPASS is enabled.")
+
+        self._validate_signing_keyring(
+            "ATTRIBUTION_SIGNING_KEYRING_JSON",
+            self.ATTRIBUTION_SIGNING_KEYRING_JSON,
+            self.ATTRIBUTION_SIGNING_KEY_ID,
+        )
+        self._validate_signing_keyring(
+            "ATTRIBUTION_ARCHIVE_SIGNING_KEYRING_JSON",
+            self.ATTRIBUTION_ARCHIVE_SIGNING_KEYRING_JSON,
+            self.ATTRIBUTION_ARCHIVE_SIGNING_KEY_ID,
+        )
+        attribution_keys = set(self.ATTRIBUTION_SIGNING_KEYRING_JSON.values())
+        archive_keys = set(self.ATTRIBUTION_ARCHIVE_SIGNING_KEYRING_JSON.values())
+        if attribution_keys.intersection(archive_keys):
+            raise ValueError("Attribution and archive signing key material must be independent.")
+        active_attribution_key = self.ATTRIBUTION_SIGNING_KEYRING_JSON.get(self.ATTRIBUTION_SIGNING_KEY_ID)
+        if self.AUDIT_SIGNING_KEY and active_attribution_key == self.AUDIT_SIGNING_KEY:
+            raise ValueError("The active attribution key must be independent from the audit certificate signing key.")
+        if self.AUDIT_SIGNING_KEY and self.AUDIT_SIGNING_KEY in archive_keys:
+            raise ValueError("Archive signing keys must be independent from the audit certificate signing key.")
+        if self.ATTRIBUTION_ARCHIVE_AUTH_TOKEN and self.ATTRIBUTION_ARCHIVE_AUTH_TOKEN in (
+            attribution_keys | archive_keys | {self.AUDIT_SIGNING_KEY}
+        ):
+            raise ValueError("Archive authentication secret must be independent from signing keys.")
+        if self.ATTRIBUTION_ARCHIVE_AUTH_TOKEN and (
+            len(self.ATTRIBUTION_ARCHIVE_AUTH_TOKEN.encode("utf-8")) < 32
+            or not _SECRET_VALUE_RE.fullmatch(self.ATTRIBUTION_ARCHIVE_AUTH_TOKEN)
+        ):
+            raise ValueError("ATTRIBUTION_ARCHIVE_AUTH_TOKEN must be a printable bearer-safe secret of at least 32 bytes.")
+        self._validate_archive_destination()
+
         if self.ENV == "production":
             if self.IS_TEST_MODE:
                 raise ValueError("IS_TEST_MODE must be False in production environments.")
@@ -113,8 +203,67 @@ class Settings(BaseSettings):
             if not self.RAZORPAY_WEBHOOK_SECRET or self.RAZORPAY_WEBHOOK_SECRET in invalid_placeholders:
                 raise ValueError("Valid RAZORPAY_WEBHOOK_SECRET must be configured for production.")
 
+            if not self.API_CREDENTIALS_JSON:
+                raise ValueError("API_CREDENTIALS_JSON must contain at least one credential in production.")
+
         self._validate_encryption_key()
         return self
+
+    @staticmethod
+    def _validate_signing_keyring(name: str, ring: dict[str, str], current_key_id: str) -> None:
+        if not isinstance(current_key_id, str) or not _SIGNING_KEY_ID_RE.fullmatch(current_key_id):
+            raise ValueError(f"{name} current key ID is invalid.")
+        for key_id, key in ring.items():
+            if not isinstance(key_id, str) or not _SIGNING_KEY_ID_RE.fullmatch(key_id):
+                raise ValueError(f"{name} contains an invalid key ID.")
+            if not isinstance(key, str) or not key:
+                raise ValueError(f"{name} values must be non-empty strings.")
+        current_key = ring.get(current_key_id)
+        if current_key is not None and (
+            len(current_key.encode("utf-8")) < 32 or not _SECRET_VALUE_RE.fullmatch(current_key)
+        ):
+            raise ValueError(f"The current key in {name} must be a printable secret of at least 32 bytes.")
+
+    @staticmethod
+    def _archive_authority(value: str, *, is_url: bool) -> str:
+        parsed = urlsplit(value if is_url else f"//{value}")
+        if is_url:
+            if parsed.scheme.lower() != "https" or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+                raise ValueError("ATTRIBUTION_ARCHIVE_URL must be an HTTPS origin without a path, query, or fragment.")
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("ATTRIBUTION_ARCHIVE_URL must not contain credentials.")
+        elif parsed.path or parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
+            raise ValueError("ATTRIBUTION_ARCHIVE_ALLOWED_HOSTS entries must be host names with optional ports.")
+        hostname = parsed.hostname
+        if not hostname:
+            raise ValueError("Archive destination must contain a host.")
+        if "*" in hostname:
+            raise ValueError("Archive destination allowlist does not support wildcard hosts.")
+        try:
+            hostname = hostname.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ValueError("Archive destination host is invalid.") from exc
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("Archive destination contains an invalid port.") from exc
+        normalized_host = hostname.lower().rstrip(".")
+        return f"{normalized_host}:{port}" if port and port != 443 else normalized_host
+
+    def _validate_archive_destination(self) -> None:
+        if not self.ATTRIBUTION_ARCHIVE_URL:
+            return
+        destination = self._archive_authority(self.ATTRIBUTION_ARCHIVE_URL, is_url=True)
+        allowed = {
+            self._archive_authority(host, is_url=False)
+            for host in self.ATTRIBUTION_ARCHIVE_ALLOWED_HOSTS
+        }
+        if destination not in allowed:
+            raise ValueError("ATTRIBUTION_ARCHIVE_URL host must exactly match ATTRIBUTION_ARCHIVE_ALLOWED_HOSTS.")
+        if not self.ATTRIBUTION_ARCHIVE_AUTH_TOKEN:
+            raise ValueError("ATTRIBUTION_ARCHIVE_AUTH_TOKEN is required when an archive destination is configured.")
+        if self.ATTRIBUTION_ARCHIVE_SIGNING_KEY_ID not in self.ATTRIBUTION_ARCHIVE_SIGNING_KEYRING_JSON:
+            raise ValueError("The current archive signing key must be present in its keyring.")
 
     def _validate_encryption_key(self) -> None:
         """Fail at startup, not on the first Razorpay call, if encrypted secrets have no usable key."""

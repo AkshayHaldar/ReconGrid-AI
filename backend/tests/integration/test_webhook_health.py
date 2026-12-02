@@ -7,13 +7,14 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from sqlalchemy import func, select
 
 from app.api.v1 import webhooks
 from app.core.config import settings
 from app.main import app
 from app.models.webhook_event import ProcessedWebhookEvent
+from tests.api_client import authenticated_client
 
 
 def sign(body: bytes) -> str:
@@ -53,7 +54,7 @@ async def add_event(event_id, event_type="settlement.processed", status="PROCESS
 
 @pytest.fixture
 async def client():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c
 
 

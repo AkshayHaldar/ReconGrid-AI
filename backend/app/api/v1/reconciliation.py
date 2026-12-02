@@ -5,14 +5,24 @@ import io
 import json
 import re
 from dataclasses import asdict
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.attribution import (
+    SigningKeyUnavailableError,
+    append_actor_attribution,
+    find_actor_attribution,
+    find_actor_attribution_by_action,
+    request_idempotency_key,
+    require_current_signing_key,
+    verify_actor_attribution,
+)
+from app.core.auth import Principal, require_roles
 from app.core.config import settings
-from app.core.database import get_db
+from app.core.database import get_db, get_mutation_db
 from app.models.reconciliation_log import ReconciliationLog
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
@@ -26,6 +36,15 @@ from app.schemas.reconciliation import (
     ReconciliationRecordListResponse,
     ReconciliationStatusResponse,
     ScorecardResponse,
+)
+from app.services.attribution_archive import (
+    ArchiveNotConfiguredError,
+    ArchiveUnavailableError,
+    ArchiveUnverifiableError,
+    LocalAttributionIntegrityError,
+    archive_status_dict,
+    export_attribution_archive,
+    verify_external_archive_coverage,
 )
 from app.services.diagnostics import DiagnosticsService
 from app.services.export_service import XLSX_MEDIA_TYPE, build_reconciliation_workbook
@@ -117,7 +136,61 @@ async def verify_audit_chain(
 ):
     """Recomputes the SHA-256 audit chain of the batch and reports the first tampered or missing row, if any."""
     result = await verify_batch_audit_chain(ReconciliationRepository(db), batch_id)
-    return ApiResponse.ok(asdict(result))
+    payload = asdict(result)
+    attribution_statuses = []
+    async for row in ReconciliationRepository(db).stream_chain_rows(batch_id):
+        attribution = await verify_actor_attribution(db, row)
+        attribution_statuses.append(asdict(attribution))
+    payload["attribution"] = {
+        "statuses": attribution_statuses,
+        "status": (
+            "VALID"
+            if all(item["status"] in {"VALID", "LEGACY_NO_ATTRIBUTION"} for item in attribution_statuses)
+            else next(
+                (
+                    item["status"]
+                    for item in attribution_statuses
+                    if item["status"] not in {"VALID", "LEGACY_NO_ATTRIBUTION"}
+                ),
+                "VALID",
+            )
+        ),
+    }
+    archive_coverage = await verify_external_archive_coverage(db, batch_id)
+    payload["external_archive"] = archive_status_dict(archive_coverage)
+    return ApiResponse.ok(payload)
+
+
+@router.post("/{batch_id}/attribution-archive")
+async def export_attribution_checkpoint_archive(
+    batch_id: str = "default",
+    _principal: Principal = Depends(require_roles("ADMIN")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Export a locally verified checkpoint snapshot to the configured external archive."""
+    try:
+        result = await export_attribution_archive(db, batch_id)
+    except ArchiveNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "ATTRIBUTION_ARCHIVE_NOT_CONFIGURED", "message": str(exc)},
+        ) from exc
+    except LocalAttributionIntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "LOCAL_ATTRIBUTION_NOT_VERIFIED", "message": str(exc)},
+        ) from exc
+    except ArchiveUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "ATTRIBUTION_ARCHIVE_UNAVAILABLE", "message": str(exc)},
+        ) from exc
+    except ArchiveUnverifiableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"code": "ATTRIBUTION_ARCHIVE_UNVERIFIABLE", "message": str(exc)},
+        ) from exc
+    return ApiResponse.ok(archive_status_dict(result))
 
 
 @router.get("/{batch_id}/audit-certificate")
@@ -217,70 +290,183 @@ async def get_reconciliation_records(
     )
 
 
-@router.post("/records/{record_id}/approve", response_model=ApiResponse[ReconciliationRecordItem])
+@router.post(
+    "/records/{record_id}/approve",
+    response_model=ApiResponse[ReconciliationRecordItem],
+)
 async def approve_suggested_match(
     record_id: str,
     action_req: ActionRequest = ActionRequest(),
-    db: AsyncSession = Depends(get_db),
+    principal: Principal = Depends(require_roles("ADMIN", "CA_REVIEWER")),
+    db: AsyncSession = Depends(get_mutation_db),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     """Single-click human approval for a SUGGESTED match."""
+    try:
+        require_current_signing_key()
+    except SigningKeyUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     repo = ReconciliationRepository(db)
-    log = await repo.get_by_id(record_id)
+    log = await repo.get_by_id_for_mutation(record_id)
     if not log:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Record not found")
+    retry_key = request_idempotency_key(
+        "approve",
+        {
+            "reconciliation_log_id": record_id,
+            "actor_id": principal.user_id,
+            "match_status": log.match_status,
+            "human_action": log.human_action,
+        },
+        idempotency_key,
+    )
+    existing = await find_actor_attribution(db, retry_key)
+    if log.match_status == "MATCHED" and log.human_action == "APPROVED":
+        approved_event = await find_actor_attribution_by_action(db, record_id, "APPROVED")
+        if approved_event is not None:
+            return ApiResponse.ok(_map_log_to_item(log))
+    if existing is not None:
+        return ApiResponse.ok(_map_log_to_item(log))
 
     log.match_status = "MATCHED"
     log.human_action = "APPROVED"
+    log.actor_id = principal.user_id
+    acted_at = datetime.now(UTC)
+    log.acted_at = acted_at
     log.diagnostic_note += f" [Approved by CA{': ' + action_req.note if action_req.note else ''}]"
     await db.flush()
+    await append_actor_attribution(
+        db,
+        log=log,
+        action="APPROVED",
+        actor_id=principal.user_id,
+        acted_at=acted_at,
+        idempotency_key=retry_key,
+    )
 
     return ApiResponse.ok(_map_log_to_item(log))
 
 
-@router.post("/{batch_id}/batch-approve", response_model=ApiResponse[BatchApproveResponse])
+@router.post(
+    "/{batch_id}/batch-approve",
+    response_model=ApiResponse[BatchApproveResponse],
+)
 async def batch_approve_suggested_matches(
     batch_id: str,
     request: BatchApproveRequest,
-    db: AsyncSession = Depends(get_db),
+    principal: Principal = Depends(require_roles("ADMIN", "CA_REVIEWER")),
+    db: AsyncSession = Depends(get_mutation_db),
 ):
     """Approve high-confidence active suggestions with one database update."""
+    try:
+        require_current_signing_key()
+    except SigningKeyUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     repo = ReconciliationRepository(db)
-    count = await repo.batch_approve_suggestions(batch_id, request.min_confidence)
+    count = await repo.batch_approve_suggestions(
+        batch_id,
+        request.min_confidence,
+        actor_id=principal.user_id,
+        acted_at=datetime.now(UTC),
+    )
     return ApiResponse.ok(BatchApproveResponse(approved_count=count, batch_id=batch_id))
 
 
-@router.post("/records/{record_id}/deny", response_model=ApiResponse[ReconciliationRecordItem])
+@router.post(
+    "/records/{record_id}/deny",
+    response_model=ApiResponse[ReconciliationRecordItem],
+)
 async def deny_suggested_match(
     record_id: str,
     action_req: ActionRequest = ActionRequest(),
-    db: AsyncSession = Depends(get_db),
+    principal: Principal = Depends(require_roles("ADMIN", "CA_REVIEWER")),
+    db: AsyncSession = Depends(get_mutation_db),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     """Single-click human dismissal of a SUGGESTED match -> moves to EXCEPTION."""
+    try:
+        require_current_signing_key()
+    except SigningKeyUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     repo = ReconciliationRepository(db)
-    log = await repo.get_by_id(record_id)
+    log = await repo.get_by_id_for_mutation(record_id)
     if not log:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Record not found")
+    retry_key = request_idempotency_key(
+        "deny",
+        {
+            "reconciliation_log_id": record_id,
+            "actor_id": principal.user_id,
+            "match_status": log.match_status,
+            "human_action": log.human_action,
+        },
+        idempotency_key,
+    )
+    existing = await find_actor_attribution(db, retry_key)
+    if log.match_status == "EXCEPTION" and log.human_action == "DENIED":
+        denied_event = await find_actor_attribution_by_action(db, record_id, "DENIED")
+        if denied_event is not None:
+            return ApiResponse.ok(_map_log_to_item(log))
+    if existing is not None:
+        return ApiResponse.ok(_map_log_to_item(log))
 
     log.match_status = "EXCEPTION"
     log.human_action = "DENIED"
+    log.actor_id = principal.user_id
+    acted_at = datetime.now(UTC)
+    log.acted_at = acted_at
     log.diagnostic_type = "UNRESOLVED"
     log.diagnostic_note = f"Human CA rejected suggestion{': ' + action_req.note if action_req.note else ''}"
     await db.flush()
+    await append_actor_attribution(
+        db,
+        log=log,
+        action="DENIED",
+        actor_id=principal.user_id,
+        acted_at=acted_at,
+        idempotency_key=retry_key,
+    )
 
     return ApiResponse.ok(_map_log_to_item(log))
 
 
-@router.post("/records/{record_id}/revert", response_model=ApiResponse[ReconciliationRecordItem])
+@router.post(
+    "/records/{record_id}/revert",
+    response_model=ApiResponse[ReconciliationRecordItem],
+)
 async def revert_human_action(
     record_id: str,
     action_req: ActionRequest = ActionRequest(),
-    db: AsyncSession = Depends(get_db),
+    principal: Principal = Depends(require_roles("ADMIN", "CA_REVIEWER")),
+    db: AsyncSession = Depends(get_mutation_db),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     """Reverts a human APPROVED or DENIED action back to SUGGESTED."""
+    try:
+        require_current_signing_key()
+    except SigningKeyUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     repo = ReconciliationRepository(db)
-    log = await repo.get_by_id(record_id)
+    log = await repo.get_by_id_for_mutation(record_id)
     if not log:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Record not found")
+    retry_key = request_idempotency_key(
+        "revert",
+        {
+            "reconciliation_log_id": record_id,
+            "actor_id": principal.user_id,
+            "match_status": log.match_status,
+            "human_action": log.human_action,
+        },
+        idempotency_key,
+    )
+    existing = await find_actor_attribution(db, retry_key)
+    if existing is not None:
+        return ApiResponse.ok(_map_log_to_item(log))
+    if idempotency_key and log.human_action is None:
+        reverted_event = await find_actor_attribution_by_action(db, record_id, "REVERTED")
+        if reverted_event is not None:
+            return ApiResponse.ok(_map_log_to_item(log))
     if log.human_action not in ("APPROVED", "DENIED"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -289,6 +475,9 @@ async def revert_human_action(
 
     log.match_status = "SUGGESTED"
     log.human_action = None
+    log.actor_id = principal.user_id
+    acted_at = datetime.now(UTC)
+    log.acted_at = acted_at
     if log.diagnostic_type == "UNRESOLVED" and log.rzp_settlement_id is not None:
         if log.match_tier == "TIER_0":
             log.diagnostic_type = "DATE_AMOUNT_FALLBACK"
@@ -298,30 +487,62 @@ async def revert_human_action(
             log.diagnostic_type = "EXACT_MATCH"
     log.diagnostic_note += f" [Reverted by CA{': ' + action_req.note if action_req.note else ''}]"
     await db.flush()
+    await append_actor_attribution(
+        db,
+        log=log,
+        action="REVERTED",
+        actor_id=principal.user_id,
+        acted_at=acted_at,
+        idempotency_key=retry_key,
+    )
 
     return ApiResponse.ok(_map_log_to_item(log))
 
 
-@router.post("/records/{record_id}/resolve-conflict", response_model=ApiResponse[ReconciliationRecordItem])
+@router.post(
+    "/records/{record_id}/resolve-conflict",
+    response_model=ApiResponse[ReconciliationRecordItem],
+)
 async def resolve_conflict(
     record_id: str,
     resolve_req: ConflictResolveRequest,
-    db: AsyncSession = Depends(get_db),
+    principal: Principal = Depends(require_roles("ADMIN", "CA_REVIEWER")),
+    db: AsyncSession = Depends(get_mutation_db),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     """Resolves a CONFLICT by binding to the chosen settlement ID or dismissing the match."""
+    try:
+        require_current_signing_key()
+    except SigningKeyUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     repo = ReconciliationRepository(db)
     setl_repo = SettlementRepository(db)
 
-    log = await repo.get_by_id(record_id)
+    chosen_setl_id = resolve_req.chosen_settlement_id.strip() if resolve_req.chosen_settlement_id else ""
+    retry_key = request_idempotency_key(
+        "conflict-resolve",
+        {
+            "reconciliation_log_id": record_id,
+            "actor_id": principal.user_id,
+            "chosen_settlement_id": chosen_setl_id,
+        },
+        idempotency_key,
+    )
+    existing = await find_actor_attribution(db, retry_key)
+    log = await repo.get_by_id_for_mutation(record_id)
     if not log:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Record not found")
+    if existing is not None:
+        return ApiResponse.ok(_map_log_to_item(log))
 
-    chosen_setl_id = resolve_req.chosen_settlement_id.strip() if resolve_req.chosen_settlement_id else ""
+    acted_at = datetime.now(UTC)
 
     # Case A: User chose to dismiss / unlink this conflict without matching
     if chosen_setl_id.upper() in {"NONE", "DISMISS", "UNLINK", "EXCEPTION"}:
         log.match_status = "EXCEPTION"
         log.human_action = "DISMISSED"
+        log.actor_id = principal.user_id
+        log.acted_at = acted_at
         log.diagnostic_type = "UNRESOLVED"
         log.rzp_settlement_id = None
         log.confidence_score = None
@@ -331,6 +552,14 @@ async def resolve_conflict(
             f"Conflict dismissed by CA: unlinked from settlement.{': ' + resolve_req.note if resolve_req.note else ''}"
         )
         await db.flush()
+        await append_actor_attribution(
+            db,
+            log=log,
+            action="DISMISSED",
+            actor_id=principal.user_id,
+            acted_at=acted_at,
+            idempotency_key=retry_key,
+        )
         return ApiResponse.ok(_map_log_to_item(log))
 
     # Case B: Resolve by linking to chosen settlement
@@ -346,16 +575,28 @@ async def resolve_conflict(
         # Fallback if synthetic identifier passed directly
         log.match_status = "MATCHED"
         log.human_action = "RESOLVED"
+        log.actor_id = principal.user_id
+        log.acted_at = acted_at
         log.diagnostic_note = (
             f"Conflict manually resolved to {chosen_setl_id}.{': ' + resolve_req.note if resolve_req.note else ''}"
         )
         await db.flush()
+        await append_actor_attribution(
+            db,
+            log=log,
+            action="RESOLVED",
+            actor_id=principal.user_id,
+            acted_at=acted_at,
+            idempotency_key=retry_key,
+        )
         return ApiResponse.ok(_map_log_to_item(log))
 
     # Link the chosen settlement to this log
     log.rzp_settlement_id = target_setl.id
     log.match_status = "MATCHED"
     log.human_action = "RESOLVED"
+    log.actor_id = principal.user_id
+    log.acted_at = acted_at
     log.confidence_score = 1.00
     bank_amt = to_decimal(log.bank_transaction.amount) if log.bank_transaction else to_decimal(0)
     log.delta_amount = abs(bank_amt - to_decimal(target_setl.amount))
@@ -370,6 +611,8 @@ async def resolve_conflict(
     for comp in competing_logs:
         comp.match_status = "EXCEPTION"
         comp.human_action = "AUTO_DISPLACED"
+        comp.actor_id = principal.user_id
+        comp.acted_at = acted_at
         comp.diagnostic_type = "UNRESOLVED"
         comp.rzp_settlement_id = None
         comp.confidence_score = None
@@ -386,6 +629,33 @@ async def resolve_conflict(
         )
 
     await db.flush()
+    for comp in competing_logs:
+        side_effect_key = request_idempotency_key(
+            "conflict-side-effect",
+            {
+                "selected_reconciliation_log_id": log.id,
+                "displaced_reconciliation_log_id": comp.id,
+                "actor_id": principal.user_id,
+                "chosen_settlement_id": chosen_setl_id,
+            },
+            idempotency_key,
+        )
+        await append_actor_attribution(
+            db,
+            log=comp,
+            action="AUTO_DISPLACED",
+            actor_id=principal.user_id,
+            acted_at=acted_at,
+            idempotency_key=side_effect_key,
+        )
+    await append_actor_attribution(
+        db,
+        log=log,
+        action="RESOLVED",
+        actor_id=principal.user_id,
+        acted_at=acted_at,
+        idempotency_key=retry_key,
+    )
     refreshed_log = await repo.get_by_id(log.id)
     return ApiResponse.ok(_map_log_to_item(refreshed_log or log))
 

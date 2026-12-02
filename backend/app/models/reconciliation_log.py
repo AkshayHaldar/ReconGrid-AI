@@ -129,6 +129,8 @@ class ReconciliationLog(Base, UUIDMixin, TimestampMixin):
     superseded: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     superseded_by_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     human_action: Mapped[str | None] = mapped_column(String(32), nullable=True)  # APPROVED | DENIED | RESOLVED
+    actor_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    acted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # SHA-256 audit chain (see module docstring)
     entry_hash: Mapped[str] = mapped_column(String(64), nullable=False)
