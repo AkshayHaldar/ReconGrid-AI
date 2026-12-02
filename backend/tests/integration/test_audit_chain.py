@@ -10,6 +10,7 @@ import hmac
 import json
 import os
 import sqlite3
+import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -185,6 +186,34 @@ async def test_wiped_batch_api_endpoints_flag_tampered(db_session: AsyncSession)
         assert cert["verification"]["status"] == "COMPROMISED"
         assert cert["verification"]["tampered"] is True
         assert cert["verification"]["reason"] == "WIPED_BATCH"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_upload_does_not_trigger_wiped_batch(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    """A batch committed between stream_chain_rows and the wiped-batch check must not appear COMPROMISED."""
+    batch_id = "concurrent_upload_batch"
+    orig_stream = ReconciliationRepository.stream_chain_rows
+    calls = 0
+
+    async def stream_with_concurrent_upload(self: ReconciliationRepository, target_batch_id: str):
+        nonlocal calls
+        calls += 1
+        async for row in orig_stream(self, target_batch_id):
+            yield row
+        if calls == 1:
+            await self.session.commit()
+            await _seed_and_reconcile(self.session, batch_id=target_batch_id, count=1)
+
+    monkeypatch.setattr(ReconciliationRepository, "stream_chain_rows", stream_with_concurrent_upload)
+
+    result = await _verify(db_session, batch_id)
+    assert result.status == "VERIFIED"
+    assert result.tampered is False
+    assert result.reason is None
+    assert result.total_records == 2
+    assert calls == 2
 
 
 @pytest.mark.asyncio
@@ -662,7 +691,7 @@ def test_migration_backfills_existing_rows_sqlite(tmp_path, monkeypatch: pytest.
 
 
 def test_migration_backfills_existing_rows_postgres(pytestconfig: pytest.Config, monkeypatch: pytest.MonkeyPatch):
-    """Tests Alembic migration 0002 backfilling existing rows on PostgreSQL."""
+    """Tests Alembic migration 0002 backfilling existing rows in an isolated PostgreSQL schema."""
     test_db_url = get_test_database_url(pytestconfig)
     if not test_db_url.startswith("postgres"):
         pytest.skip("PostgreSQL test database not configured (run with --postgres)")
@@ -671,38 +700,37 @@ def test_migration_backfills_existing_rows_postgres(pytestconfig: pytest.Config,
 
     from alembic import command
 
-    base_url = test_db_url.rsplit("/", 1)[0]
-    mig_db_name = "recongrid_mig_test"
-    mig_db_url = f"{base_url}/{mig_db_name}"
+    mig_schema = f"mig_test_{uuid.uuid4().hex[:12]}"
+    pg_connect_args = {"server_settings": {"search_path": mig_schema}}
 
-    async def _setup_clean_db():
-        admin_engine = create_async_engine(test_db_url, isolation_level="AUTOCOMMIT")
-        async with admin_engine.connect() as conn:
-            await conn.execute(text(f"DROP DATABASE IF EXISTS {mig_db_name} WITH (FORCE)"))
-            await conn.execute(text(f"CREATE DATABASE {mig_db_name}"))
+    async def _setup_clean_schema():
+        admin_engine = create_async_engine(test_db_url)
+        async with admin_engine.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{mig_schema}"'))
         await admin_engine.dispose()
 
-    async def _cleanup_db():
-        admin_engine = create_async_engine(test_db_url, isolation_level="AUTOCOMMIT")
-        async with admin_engine.connect() as conn:
-            await conn.execute(text(f"DROP DATABASE IF EXISTS {mig_db_name} WITH (FORCE)"))
+    async def _cleanup_schema():
+        admin_engine = create_async_engine(test_db_url)
+        async with admin_engine.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{mig_schema}" CASCADE'))
         await admin_engine.dispose()
 
     try:
-        asyncio.run(_setup_clean_db())
+        asyncio.run(_setup_clean_schema())
     except Exception as exc:
-        pytest.skip(f"Could not initialize PostgreSQL migration test database: {exc}")
+        pytest.skip(f"Could not initialize PostgreSQL migration test schema: {exc}")
 
     try:
-        monkeypatch.setenv("DATABASE_URL", mig_db_url)
+        monkeypatch.setenv("DATABASE_URL", test_db_url)
         backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         cfg = Config(os.path.join(backend_dir, "alembic.ini"))
         cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
+        cfg.attributes["schema"] = mig_schema
 
         command.upgrade(cfg, "0001")
 
         async def _insert_legacy_rows():
-            engine = create_async_engine(mig_db_url)
+            engine = create_async_engine(test_db_url, connect_args=pg_connect_args)
             async with engine.begin() as conn:
                 await conn.execute(
                     text(
@@ -729,7 +757,7 @@ def test_migration_backfills_existing_rows_postgres(pytestconfig: pytest.Config,
         command.upgrade(cfg, "0002")
 
         async def _verify_postgres_chain():
-            engine = create_async_engine(mig_db_url)
+            engine = create_async_engine(test_db_url, connect_args=pg_connect_args)
             session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
             async with session_factory() as session:
                 for batch, expected in (("legacy", 3), ("other", 1)):
@@ -776,6 +804,6 @@ def test_migration_backfills_existing_rows_postgres(pytestconfig: pytest.Config,
         command.downgrade(cfg, "0001")
     finally:
         try:
-            asyncio.run(_cleanup_db())
+            asyncio.run(_cleanup_schema())
         except Exception:
             pass

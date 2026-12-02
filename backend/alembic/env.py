@@ -41,10 +41,12 @@ def get_url() -> str:
 
 
 def do_run_migrations(connection: Connection) -> None:
+    schema = config.attributes.get("schema")
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
         compare_type=True,
+        version_table_schema=schema if isinstance(schema, str) else None,
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -72,9 +74,12 @@ def run_migrations_offline() -> None:
 async def run_async_migrations() -> None:
     """Run migrations in 'online' mode for asyncpg PostgreSQL."""
     url = get_url()
+    schema = config.attributes.get("schema")
+    connect_args = {"server_settings": {"search_path": schema}} if schema else {}
     connectable = create_async_engine(
         url,
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
 
     async with connectable.connect() as connection:
@@ -99,7 +104,9 @@ def run_migrations_online() -> None:
     else:
         from sqlalchemy import create_engine
 
-        connectable = create_engine(url, poolclass=pool.NullPool)
+        schema = config.attributes.get("schema")
+        connect_args = {"options": f"-c search_path={schema}"} if schema else {}
+        connectable = create_engine(url, poolclass=pool.NullPool, connect_args=connect_args)
         with connectable.connect() as connection:
             do_run_migrations(connection)
 

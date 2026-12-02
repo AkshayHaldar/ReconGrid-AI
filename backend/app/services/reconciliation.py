@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -679,16 +679,22 @@ async def verify_batch_audit_chain(recon_repo: ReconciliationRepository, batch_i
 
     Rows are streamed from the database in chunks, so memory stays flat however many logs the batch holds.
     """
-    walker = _ChainWalker()
-    async for row in recon_repo.stream_chain_rows(batch_id):
-        walker.feed(row)
-    result = walker.result()
-    if result.total_records == 0:
-        # Check whether bank_transactions exist for that batch_id so wiping all logs for an existing batch
-        # is flagged instead of certified.
-        stmt = select(BankTransaction.id).where(BankTransaction.batch_id == batch_id).limit(1)
-        has_bank_txs = (await recon_repo.session.execute(stmt)).scalar_one_or_none() is not None
-        if has_bank_txs:
+    for attempt in range(2):
+        walker = _ChainWalker()
+        async for row in recon_repo.stream_chain_rows(batch_id):
+            walker.feed(row)
+        result = walker.result()
+        if result.total_records > 0:
+            return result
+
+        # Check both tables in one SQL statement (a single snapshot) so a concurrent upload committing
+        # between stream_chain_rows and this check cannot look like a wiped batch.
+        stmt = select(
+            exists().where(BankTransaction.batch_id == batch_id),
+            exists().where(ReconciliationLog.batch_id == batch_id),
+        )
+        has_bank_txs, has_logs = (await recon_repo.session.execute(stmt)).one()
+        if has_bank_txs and not has_logs:
             return AuditChainResult(
                 status="COMPROMISED",
                 tampered=True,
@@ -697,6 +703,8 @@ async def verify_batch_audit_chain(recon_repo: ReconciliationRepository, batch_i
                 chain_head=None,
                 reason="WIPED_BATCH",
             )
+        if not has_logs or attempt == 1:
+            return result
     return result
 
 
