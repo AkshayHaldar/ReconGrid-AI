@@ -63,7 +63,7 @@ class Settings(BaseSettings):
     # Settlement Q&A Agent & OCR
     LLM_PROVIDER: str = "nvidia"  # "nvidia", "openai", "anthropic", "ollama", or "vllm"
     LLM_API_KEY: str = ""
-    LLM_MODEL: str = "meta/llama-3.1-70b-instruct"
+    LLM_MODEL: str = "meta/llama-3.3-70b-instruct"
     LLM_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
 
     # OCR / Vision Configuration (Optional for scanned PDFs)

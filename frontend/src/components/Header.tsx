@@ -200,7 +200,7 @@ export const Header: React.FC<HeaderProps> = ({
                 onClick={onOpenSync}
                 className="p-1.5 bg-transparent hover:bg-[#161922] border border-transparent hover:border-[#1e222d] text-amber-400 rounded-md transition cursor-pointer"
                 title="Razorpay Gateway API Sync & 60-Transaction Test Seeder"
-                aria-label="Sync / Seed"
+                aria-label="Sync Gateway & Test Data"
               >
                 <Zap className="w-3.5 h-3.5" />
               </button>
