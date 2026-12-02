@@ -120,7 +120,7 @@ async def metrics_access_guard(
     authorization: str | None = Header(default=None),
 ) -> None:
     """Protects the /metrics endpoint with optional internal bearer token or internal network check."""
-    expected_token = settings.METRICS_BEARER_TOKEN.strip()
+    expected_token = resolve_secret(settings.METRICS_BEARER_TOKEN).strip()
     if not expected_token:
         return
 
