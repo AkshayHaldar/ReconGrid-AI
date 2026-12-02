@@ -14,6 +14,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from app.core.config import settings
 from app.models.reconciliation_log import ReconciliationLog
+from app.services.fee_profile import FeeProfile
 from app.utils.money import calculate_standard_fees, to_decimal
 
 BANK_LEDGER = "Bank Account"
@@ -61,6 +62,7 @@ def build_voucher_lines(
     charges_ledger: str = GATEWAY_CHARGES_LEDGER,
     gst_ledger: str = INPUT_GST_LEDGER,
     clearing_ledger: str = CLEARING_LEDGER,
+    fee_profile: FeeProfile | None = None,
 ):
     """Return (debits, credit) as ledger/amount pairs, or None when the record is not postable."""
     bank, rzp = log.bank_transaction, log.rzp_settlement
@@ -83,12 +85,17 @@ def build_voucher_lines(
 
     # Diagnostics can match a TDS/refund payout using estimated MDR when the gateway sent
     # no fee fields. Only book that estimate if it restores the exact voucher balance.
-    if fee + tax == ZERO and (tds > ZERO or refund > ZERO):
-        estimated_fee, estimated_tax, _ = calculate_standard_fees(
-            gross, mdr_rate=settings.DEFAULT_MDR_RATE, gst_rate=settings.GST_RATE
+    if fee + tax == ZERO and (tds > ZERO or refund > ZERO or fee_profile):
+        estimates = [fee_profile.charges(rule, gross) for rule in fee_profile.rules] if fee_profile else []
+        # The standard estimate stays as the last resort: a row reconciled before the profile
+        # was saved or edited may balance only with it.
+        estimates.append(
+            calculate_standard_fees(gross, mdr_rate=settings.DEFAULT_MDR_RATE, gst_rate=settings.GST_RATE)[:2]
         )
-        if bank_amount + tds + refund + estimated_fee + estimated_tax == gross:
-            fee, tax = estimated_fee, estimated_tax
+        for estimated_fee, estimated_tax in estimates:
+            if bank_amount + tds + refund + estimated_fee + estimated_tax == gross:
+                fee, tax = estimated_fee, estimated_tax
+                break
 
     debits = [
         (bank_ledger, bank_amount),
@@ -112,6 +119,7 @@ def build_tally_xml(
     charges_ledger: str = GATEWAY_CHARGES_LEDGER,
     gst_ledger: str = INPUT_GST_LEDGER,
     clearing_ledger: str = CLEARING_LEDGER,
+    fee_profile: FeeProfile | None = None,
 ) -> TallyExport:
     for ledger_name in (bank_ledger, charges_ledger, gst_ledger, clearing_ledger):
         _validate_ledger_name(ledger_name)
@@ -137,6 +145,7 @@ def build_tally_xml(
             charges_ledger=charges_ledger,
             gst_ledger=gst_ledger,
             clearing_ledger=clearing_ledger,
+            fee_profile=fee_profile,
         )
         if lines is None:
             continue
