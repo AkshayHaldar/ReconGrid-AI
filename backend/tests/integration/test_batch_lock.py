@@ -20,6 +20,7 @@ from app.models.webhook_event import ProcessedWebhookEvent
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.razorpay import RazorpayRefundPayload
 from app.services.razorpay_client import RazorpayClient
+from tests.api_client import authenticated_client
 
 CSV = (
     "Date,Chq/Ref No.,Narration,Deposit Amt.,Withdrawal Amt.\n"
@@ -118,7 +119,7 @@ async def test_writer_waits_for_webhook_reconcile_on_same_batch(kind, snapshots)
     holder = asyncio.create_task(webhooks.reconcile_webhook_event("evt_holder"))
     await asyncio.wait_for(holder_entered.wait(), 5)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         contender = asyncio.create_task(contender_request(client, kind))
         try:
             await asyncio.sleep(0.3)
@@ -153,7 +154,7 @@ async def test_two_uploads_on_one_batch_do_not_interleave(monkeypatch):
 
     monkeypatch.setattr(webhooks.ReconciliationEngine, "reconcile_batch", fake_reconcile)
     second_csv = CSV + "25/08/2026,CMS002938491806,CMS/CMS002938491806/RAZORPAY ORDER 4522,1200.00,0.00\n"
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         first = asyncio.create_task(
             client.post(
                 "/api/v1/bank/upload",
@@ -188,7 +189,7 @@ async def test_other_batches_are_not_blocked_on_postgres(snapshots):
     holder = asyncio.create_task(webhooks.reconcile_webhook_event("evt_holder"))
     await asyncio.wait_for(holder_entered.wait(), 5)
     try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await asyncio.wait_for(
                 client.post("/api/v1/reconciliation/other/batch-approve", json={"min_confidence": 0.9}), 5
             )
@@ -206,7 +207,7 @@ async def test_upload_does_not_hold_the_audit_chain_lock_while_waiting_for_the_b
         pytest.skip("advisory locks are PostgreSQL only")
     async with webhooks.async_session_factory() as holder:
         await lock_batch(holder, "default")
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
             upload = asyncio.create_task(contender_request(client, "bank_upload"))
             await asyncio.sleep(0.3)
             assert not upload.done()
@@ -266,7 +267,7 @@ async def test_sync_does_not_hold_the_batch_lock_while_fetching_refunds(monkeypa
         return 0
 
     monkeypatch.setattr(RazorpayClient, "sync_refunds", slow_refunds)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         sync = asyncio.create_task(contender_request(client, "razorpay_sync"))
         try:
             await asyncio.wait_for(entered.wait(), 5)
@@ -287,11 +288,10 @@ async def test_editing_a_replaced_row_is_refused(kind):
         log.superseded = True
         await db.commit()
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await contender_request(client, kind)
 
     assert response.status_code == 409, response.text
     assert "newer reconciliation run" in response.text
     async with webhooks.async_session_factory() as db:
         assert (await db.get(ReconciliationLog, "log-lock")).match_status == "SUGGESTED"
-

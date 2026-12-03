@@ -10,7 +10,7 @@ from decimal import Decimal
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +25,7 @@ from app.services.reconciliation import (
     build_audit_certificate,
     verify_batch_audit_chain,
 )
+from tests.api_client import authenticated_client
 
 BATCH = "audit_batch"
 
@@ -299,7 +300,7 @@ async def _verify_api(client: AsyncClient, batch_id: str = "default") -> dict:
 
 @pytest.mark.asyncio
 async def test_manual_actions_keep_chain_verified(db_session: AsyncSession):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         records = await _api_batch(client)
         initial = await _verify_api(client)
         assert initial["status"] == "VERIFIED"
@@ -336,7 +337,7 @@ async def test_manual_actions_keep_chain_verified(db_session: AsyncSession):
 
 @pytest.mark.asyncio
 async def test_manual_action_then_sql_edit_is_still_caught(db_session: AsyncSession):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         records = await _api_batch(client)
         rec_id = records[0]["id"]
         await client.post(f"/api/v1/reconciliation/records/{rec_id}/approve", json={"note": "ok"})
@@ -356,7 +357,7 @@ async def test_manual_action_then_sql_edit_is_still_caught(db_session: AsyncSess
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["approve", "deny"])
 async def test_sql_edit_before_a_manual_action_stays_compromised(db_session: AsyncSession, action: str):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         records = await _api_batch(client)
         rec_id = next(record["id"] for record in records if record["match_status"] == "SUGGESTED")
         assert (await _verify_api(client))["status"] == "VERIFIED"
@@ -380,7 +381,7 @@ async def test_sql_edit_before_a_manual_action_stays_compromised(db_session: Asy
 
 @pytest.mark.asyncio
 async def test_sql_edit_before_batch_approve_stays_compromised(db_session: AsyncSession):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         await _api_batch(client)
         victim = (
             (
@@ -444,7 +445,7 @@ async def test_verify_streams_rows_in_chunks_without_loading_orm_objects(
 
 @pytest.mark.asyncio
 async def test_batch_approve_reseals_rows(db_session: AsyncSession):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         await _api_batch(client)
         resp = await client.post("/api/v1/reconciliation/default/batch-approve", json={"min_confidence": 0.0})
         assert resp.status_code == 200
@@ -458,7 +459,7 @@ async def test_verify_endpoint_reports_modified_row(db_session: AsyncSession):
     victim = (
         (await db_session.execute(select(ReconciliationLog).order_by(ReconciliationLog.created_at))).scalars().all()[3]
     )
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         assert (await _verify_api(client, BATCH))["status"] == "VERIFIED"
         await db_session.execute(
             text("UPDATE reconciliation_logs SET delta_amount = 1.00 WHERE id = :id"), {"id": victim.id}
@@ -477,7 +478,7 @@ async def test_verify_endpoint_reports_modified_row(db_session: AsyncSession):
 async def test_certificate_signed_with_hmac(db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "AUDIT_SIGNING_KEY", "unit-test-key")
     await _seed_and_reconcile(db_session)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get(f"/api/v1/reconciliation/{BATCH}/audit-certificate")
     assert resp.status_code == 200
     assert "attachment" in resp.headers["content-disposition"]
@@ -510,7 +511,7 @@ async def test_certificate_reports_compromised_batch(db_session: AsyncSession):
         text("UPDATE reconciliation_logs SET match_status = 'MATCHED' WHERE id = :id"), {"id": logs[-1].id}
     )
     await db_session.commit()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         cert = (await client.get(f"/api/v1/reconciliation/{BATCH}/audit-certificate")).json()
     assert cert["verification"]["status"] == "COMPROMISED"
     assert cert["verification"]["failed_at_id"] == logs[-1].id
@@ -551,6 +552,8 @@ def test_migration_backfills_existing_rows_into_a_valid_chain(tmp_path, monkeypa
     conn.close()
 
     command.upgrade(cfg, "0002")
+    command.upgrade(cfg, "0003")
+    command.upgrade(cfg, "0004")
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
@@ -588,6 +591,37 @@ def test_migration_backfills_existing_rows_into_a_valid_chain(tmp_path, monkeypa
         )
         assert len(rows) == 4
         assert verify_chain(rows).status == "VERIFIED"
+        assert all(row.actor_id is None and row.acted_at is None for row in rows)
     engine.dispose()
+
+    conn = sqlite3.connect(db_file)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(reconciliation_logs)").fetchall()}
+    assert "actor_id" in columns
+    assert "acted_at" in columns
+    conn.close()
+
+    conn = sqlite3.connect(db_file)
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    ).fetchall()}
+    assert "reconciliation_actor_attributions" in tables
+    assert "reconciliation_attribution_checkpoints" in tables
+    conn.close()
+
+    command.downgrade(cfg, "0003")
+    conn = sqlite3.connect(db_file)
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    ).fetchall()}
+    assert "reconciliation_actor_attributions" not in tables
+    assert "reconciliation_attribution_checkpoints" not in tables
+    conn.close()
+
+    command.downgrade(cfg, "0002")
+    conn = sqlite3.connect(db_file)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(reconciliation_logs)").fetchall()}
+    assert "actor_id" not in columns
+    assert "acted_at" not in columns
+    conn.close()
 
     command.downgrade(cfg, "0001")

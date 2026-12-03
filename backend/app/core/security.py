@@ -70,15 +70,15 @@ def mask_secret(value: str, visible_prefix: int = 8, visible_suffix: int = 4) ->
     return value[:visible_prefix] + "•" * hidden + tail
 
 
-def is_internal_ip(client_ip: str | None) -> bool:
-    """Checks whether an IP address belongs to loopback or RFC1918 private subnets."""
+def is_loopback_ip(client_ip: str | None) -> bool:
+    """Checks whether the direct TCP peer is loopback."""
     if not client_ip:
         return False
     if client_ip in ("localhost", "testclient", "127.0.0.1", "::1"):
         return True
     try:
         ip = ipaddress.ip_address(client_ip)
-        return ip.is_loopback or ip.is_private
+        return ip.is_loopback
     except ValueError:
         return False
 
@@ -119,31 +119,23 @@ async def metrics_access_guard(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> None:
-    """Protects the /metrics endpoint with optional internal bearer token or internal network check."""
+    """Protect the /metrics endpoint using direct-peer authorization only."""
     expected_token = settings.METRICS_BEARER_TOKEN.strip()
-    if not expected_token:
-        return
-
-    # 1. Bearer Token Check
-    if authorization:
-        parts = authorization.split()
-        if len(parts) == 2 and parts[0].lower() == "bearer":
-            if hmac.compare_digest(parts[1], expected_token):
-                return
-
-    # 2. Internal Network Check (Client IP or X-Forwarded-For)
-    client_ip = None
-    if request.client:
-        client_ip = request.client.host
-    if not client_ip and "x-forwarded-for" in request.headers:
-        client_ip = request.headers["x-forwarded-for"].split(",")[0].strip()
-
-    if client_ip and (client_ip in settings.METRICS_INTERNAL_IPS or is_internal_ip(client_ip)):
-        return
+    if expected_token:
+        if authorization:
+            parts = authorization.split()
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                if hmac.compare_digest(parts[1], expected_token):
+                    return
+        client_ip = request.client.host if request.client else None
+    else:
+        client_ip = request.client.host if request.client else None
+        if settings.ENV in {"development", "testing"} and client_ip and is_loopback_ip(client_ip):
+            return
 
     logger.warning("metrics_unauthorized_access_attempt", client_ip=client_ip)
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Unauthorized metrics access. Valid Bearer token or internal network required.",
+        detail="Unauthorized metrics access. A valid Bearer token is required.",
         headers={"WWW-Authenticate": "Bearer"},
     )

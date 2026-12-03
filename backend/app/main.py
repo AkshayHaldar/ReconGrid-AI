@@ -61,6 +61,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 
     return JSONResponse(
         status_code=exc.status_code,
+        headers=exc.headers,
         content={
             "success": False,
             "data": None,
@@ -100,7 +101,7 @@ async def general_exception_handler(request: Request, exc: Exception):
             "error": {
                 "code": "INTERNAL_SERVER_ERROR",
                 "message": "An unexpected error occurred during reconciliation processing.",
-                "details": str(exc) if (settings.ENV == "development" and settings.DEBUG_ERRORS) else None,
+                "details": None,
             },
         },
     )

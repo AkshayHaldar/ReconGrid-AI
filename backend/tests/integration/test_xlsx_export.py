@@ -4,13 +4,14 @@ import io
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from openpyxl import load_workbook
 
 from app.main import app
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationLog
+from tests.api_client import authenticated_client
 
 
 def _log(batch, key, utr, setl, status, amount="100.00"):
@@ -46,7 +47,7 @@ async def test_xlsx_export(db_session):
     db_session.add(_log("xl", "r2", "=1+2", "setl_2", "EXCEPTION", "90.00"))
     await db_session.commit()
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/api/v1/reconciliation/xl/export-xlsx")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/vnd.openxmlformats")
