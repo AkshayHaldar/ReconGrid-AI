@@ -1,14 +1,106 @@
 """Integration tests for all REST API endpoints: bank, razorpay, reconciliation, qa, and demo."""
 
+import asyncio
 import io
+from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 from httpx import ASGITransport
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main import app
+from app.models.bank_transaction import BankTransaction
+from app.models.razorpay_settlement import RazorpaySettlement
+from app.models.reconciliation_actor_attribution import ReconciliationActorAttribution
 from app.models.reconciliation_log import ReconciliationLog
 from tests.api_client import authenticated_client
+
+
+async def test_single_human_decisions_append_history_and_undo_the_active_successor(db_session: AsyncSession):
+    bank = BankTransaction(
+        id="audit-bank", batch_id="audit", row_hash="audit-human-actions",
+        date=datetime(2026, 11, 26, tzinfo=UTC), amount=Decimal("100.00"), direction="CREDIT", description="Audit fixture",
+    )
+    original = ReconciliationLog(
+        id="audit-original", bank_tx_id=bank.id, batch_id="audit", match_status="SUGGESTED",
+        match_tier="TIER_2", confidence_score=0.95, diagnostic_type="FUZZY_MATCH", diagnostic_note="Initial suggestion",
+    )
+    db_session.add_all((bank, original))
+    await db_session.commit()
+    route = "/api/v1/reconciliation/records"
+
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
+        approvals = await asyncio.gather(*(
+            client.post(f"{route}/{original.id}/approve", json={"note": "Reviewed"}) for _ in range(2)
+        ))
+        assert sorted(response.status_code for response in approvals) == [200, 409]
+        response = next(response for response in approvals if response.status_code == 200)
+        approved = response.json()["data"]
+        assert approved["id"] != original.id
+        assert approved["match_status"] == "MATCHED"
+        assert (await client.post(f"{route}/{original.id}/deny", json={})).status_code == 409
+
+        response = await client.post(f"{route}/{approved['id']}/revert", json={})
+        assert response.status_code == 200
+        suggested = response.json()["data"]
+        assert suggested["match_status"] == "SUGGESTED"
+        assert suggested["id"] != approved["id"]
+
+        response = await client.post(f"{route}/{suggested['id']}/deny", json={})
+        assert response.status_code == 200
+        denied = response.json()["data"]
+        assert denied["match_status"] == "EXCEPTION"
+        assert denied["id"] != suggested["id"]
+        response = await client.post(f"{route}/{denied['id']}/revert", json={})
+        assert response.status_code == 200
+        reverted_denial = response.json()["data"]
+        assert reverted_denial["match_status"] == "SUGGESTED" and reverted_denial["human_action"] is None
+        assert (await client.post(f"{route}/{reverted_denial['id']}/revert", json={})).status_code == 409
+        assert (await client.post(f"{route}/{reverted_denial['id']}/resolve-conflict", json={"chosen_settlement_id": "DISMISS"})).status_code == 409
+
+    await db_session.refresh(original)
+    assert original.superseded and original.superseded_by_id == approved["id"]
+    assert original.match_status == "SUGGESTED" and original.diagnostic_note == "Initial suggestion"
+    approval = await db_session.get(ReconciliationLog, approved["id"])
+    assert approval is not None and approval.superseded and approval.superseded_by_id == suggested["id"]
+    assert approval.match_status == "MATCHED" and approval.human_action == "APPROVED"
+
+
+@pytest.mark.parametrize("active_claim", ["MATCHED", "SUGGESTED"])
+async def test_reverting_denial_preserves_another_active_settlement_claim(db_session: AsyncSession, active_claim: str):
+    now = datetime.now(UTC)
+    settlement = RazorpaySettlement(
+        id="claimed-settlement", settlement_id="setl_active_claim", amount=Decimal("100.00"), settlement_created_at=now,
+    )
+    denied_tx = BankTransaction(
+        id="denied-tx", batch_id="revert-claim", row_hash="denied-tx", date=now,
+        amount=Decimal("100.00"), direction="CREDIT", description="Denied transaction",
+    )
+    claimant_tx = BankTransaction(
+        id="claimant-tx", batch_id="revert-claim", row_hash="claimant-tx", date=now,
+        amount=Decimal("100.00"), direction="CREDIT", description="Claimant transaction",
+    )
+    denied = ReconciliationLog(
+        id="denied-log", batch_id="revert-claim", bank_tx_id=denied_tx.id, rzp_settlement_id=settlement.id,
+        match_status="EXCEPTION", human_action="DENIED", match_tier="TIER_2",
+        diagnostic_type="UNRESOLVED", diagnostic_note="Suggestion denied",
+    )
+    claimant = ReconciliationLog(
+        id="claimant-log", batch_id="revert-claim", bank_tx_id=claimant_tx.id, rzp_settlement_id=settlement.id,
+        match_status=active_claim, match_tier="TIER_2", diagnostic_type="FUZZY_MATCH", diagnostic_note="Active claim",
+    )
+    db_session.add_all((settlement, denied_tx, claimant_tx, denied, claimant))
+    await db_session.commit()
+
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
+        result = await client.post(f"/api/v1/reconciliation/records/{denied.id}/revert", json={})
+    assert result.status_code == 409
+    await db_session.refresh(denied)
+    await db_session.refresh(claimant)
+    assert not denied.superseded and denied.human_action == "DENIED"
+    assert not claimant.superseded and claimant.match_status == active_claim
 
 
 @pytest.mark.asyncio
@@ -57,7 +149,7 @@ async def test_razorpay_sync_and_list_endpoints(db_session: AsyncSession):
 
 
 @pytest.mark.asyncio
-async def test_reconciliation_status_records_and_actions(db_session: AsyncSession):
+async def test_reconciliation_status_records_and_export(db_session: AsyncSession):
     transport = ASGITransport(app=app)
     async with authenticated_client(transport=transport, base_url="http://test") as client:
         # Seed test batch
@@ -77,29 +169,81 @@ async def test_reconciliation_status_records_and_actions(db_session: AsyncSessio
         assert records_data["success"] is True
         records = records_data["data"]["records"]
         assert len(records) > 0
-        rec_id = records[0]["id"]
+
+        now = datetime.now(UTC)
+        action_bank = BankTransaction(
+            id="api-human-action-bank",
+            batch_id="api-human-actions",
+            row_hash="api-human-action-bank",
+            date=now,
+            amount=Decimal("100.00"),
+            direction="CREDIT",
+            description="Human action fixture",
+        )
+        conflict_bank = BankTransaction(
+            id="api-conflict-bank",
+            batch_id="api-human-actions",
+            row_hash="api-conflict-bank",
+            date=now,
+            amount=Decimal("100.00"),
+            direction="CREDIT",
+            description="Conflict fixture",
+        )
+        conflict_settlement = RazorpaySettlement(
+            id="api-conflict-settlement",
+            settlement_id="setl_api_conflict",
+            amount=Decimal("100.00"),
+            settlement_created_at=now,
+        )
+        suggested_log = ReconciliationLog(
+            id="api-human-suggested",
+            bank_tx_id=action_bank.id,
+            batch_id="api-human-actions",
+            match_status="SUGGESTED",
+            match_tier="TIER_2",
+            confidence_score=0.95,
+            diagnostic_type="FUZZY_MATCH",
+            diagnostic_note="Human action fixture",
+        )
+        conflict_log = ReconciliationLog(
+            id="api-human-conflict",
+            bank_tx_id=conflict_bank.id,
+            batch_id="api-human-actions",
+            rzp_settlement_id=conflict_settlement.id,
+            match_status="CONFLICT",
+            match_tier="TIER_2",
+            confidence_score=0.80,
+            diagnostic_type="UNRESOLVED",
+            diagnostic_note="Conflict fixture",
+        )
+        db_session.add_all((action_bank, conflict_bank, conflict_settlement, suggested_log, conflict_log))
+        await db_session.commit()
 
         # 3. Approve action & revert back to SUGGESTED
         appr_resp = await client.post(
-            f"/api/v1/reconciliation/records/{rec_id}/approve",
+            f"/api/v1/reconciliation/records/{suggested_log.id}/approve",
             json={"note": "Approved by auditor"},
         )
         assert appr_resp.status_code == 200
         assert appr_resp.json()["data"]["match_status"] == "MATCHED"
-        approved_log = await db_session.get(ReconciliationLog, rec_id)
+        approved_id = appr_resp.json()["data"]["id"]
+        approved_log = await db_session.get(ReconciliationLog, approved_id)
         assert approved_log is not None
         await db_session.refresh(approved_log)
         assert approved_log.actor_id == "test:admin"
         assert approved_log.acted_at is not None
+        await db_session.refresh(suggested_log)
+        assert suggested_log.superseded and suggested_log.superseded_by_id == approved_id
 
         rev_appr_resp = await client.post(
-            f"/api/v1/reconciliation/records/{rec_id}/revert",
+            f"/api/v1/reconciliation/records/{approved_id}/revert",
             json={"note": "Undo approval"},
         )
         assert rev_appr_resp.status_code == 200
         assert rev_appr_resp.json()["data"]["match_status"] == "SUGGESTED"
         assert rev_appr_resp.json()["data"]["human_action"] is None
-        reverted_log = await db_session.get(ReconciliationLog, rec_id)
+        reverted_id = rev_appr_resp.json()["data"]["id"]
+        reverted_log = await db_session.get(ReconciliationLog, reverted_id)
         assert reverted_log is not None
         await db_session.refresh(reverted_log)
         assert reverted_log.actor_id == "test:admin"
@@ -108,35 +252,48 @@ async def test_reconciliation_status_records_and_actions(db_session: AsyncSessio
 
         # 4. Deny action & revert back to SUGGESTED
         deny_resp = await client.post(
-            f"/api/v1/reconciliation/records/{rec_id}/deny",
+            f"/api/v1/reconciliation/records/{reverted_id}/deny",
             json={"note": "Rejected discrepancy"},
         )
         assert deny_resp.status_code == 200
         assert deny_resp.json()["data"]["match_status"] == "EXCEPTION"
-        denied_log = await db_session.get(ReconciliationLog, rec_id)
+        denied_id = deny_resp.json()["data"]["id"]
+        denied_log = await db_session.get(ReconciliationLog, denied_id)
         assert denied_log is not None
         await db_session.refresh(denied_log)
         assert denied_log.actor_id == "test:admin"
         assert denied_log.acted_at is not None
 
         rev_deny_resp = await client.post(
-            f"/api/v1/reconciliation/records/{rec_id}/revert",
+            f"/api/v1/reconciliation/records/{denied_id}/revert",
             json={"note": "Undo denial"},
         )
         assert rev_deny_resp.status_code == 200
         assert rev_deny_resp.json()["data"]["match_status"] == "SUGGESTED"
         assert rev_deny_resp.json()["data"]["human_action"] is None
+        reverted_denial_id = rev_deny_resp.json()["data"]["id"]
 
         # Reverting a record without APPROVED/DENIED human_action returns 409
-        assert (await client.post(f"/api/v1/reconciliation/records/{rec_id}/revert", json={})).status_code == 409
+        assert (
+            await client.post(f"/api/v1/reconciliation/records/{reverted_denial_id}/revert", json={})
+        ).status_code == 409
 
         # 5. Resolve conflict action
         resolve_resp = await client.post(
-            f"/api/v1/reconciliation/records/{rec_id}/resolve-conflict",
-            json={"chosen_settlement_id": "setl_chosen_123", "note": "Resolved manual match"},
+            f"/api/v1/reconciliation/records/{conflict_log.id}/resolve-conflict",
+            json={"chosen_settlement_id": conflict_settlement.settlement_id, "note": "Resolved manual match"},
         )
         assert resolve_resp.status_code == 200
         assert resolve_resp.json()["data"]["match_status"] == "MATCHED"
+        resolved_log = await db_session.get(ReconciliationLog, resolve_resp.json()["data"]["id"])
+        assert resolved_log is not None and resolved_log.actor_id == "test:admin"
+        assert resolved_log.acted_at is not None
+        resolution_event = await db_session.scalar(
+            select(ReconciliationActorAttribution).where(
+                ReconciliationActorAttribution.reconciliation_log_id == resolved_log.id
+            )
+        )
+        assert resolution_event is not None and resolution_event.action == "RESOLVED"
 
         # 6. Action on nonexistent record (404s)
         assert (
@@ -154,7 +311,7 @@ async def test_reconciliation_status_records_and_actions(db_session: AsyncSessio
             )
         ).status_code == 404
 
-        # 7. Export CSV
+        # 4. Export CSV.
         export_resp = await client.get("/api/v1/reconciliation/default/export")
         assert export_resp.status_code == 200
         assert "text/csv" in export_resp.headers.get("content-type", "")
@@ -185,7 +342,8 @@ async def test_conflict_locking_and_competing_resolution_flow(db_session: AsyncS
         rec_a, rec_b = conflicts[0], conflicts[1]
         assert rec_a["match_status"] == "CONFLICT"
         assert rec_b["match_status"] == "CONFLICT"
-        target_setl_id = rec_a["rzp_settlement_id"] or "setl_Kjs9283jkd911"
+        target_setl_id = rec_a["rzp_settlement_id"]
+        assert target_setl_id
 
         # 4. Resolve conflict on rec_a allocating the settlement
         res_resp = await client.post(
@@ -196,33 +354,57 @@ async def test_conflict_locking_and_competing_resolution_flow(db_session: AsyncS
         resolved_a = res_resp.json()["data"]
         assert resolved_a["match_status"] == "MATCHED"
         assert resolved_a["human_action"] == "RESOLVED"
-        resolved_log = await db_session.get(ReconciliationLog, rec_a["id"])
+        original_a = await db_session.get(ReconciliationLog, rec_a["id"])
+        assert original_a is not None
+        await db_session.refresh(original_a)
+        assert original_a.match_status == "CONFLICT"
+        assert original_a.superseded and original_a.superseded_by_id == resolved_a["id"]
+        resolved_log = await db_session.get(ReconciliationLog, resolved_a["id"])
         assert resolved_log is not None
         await db_session.refresh(resolved_log)
         assert resolved_log.actor_id == "test:admin"
         assert resolved_log.acted_at is not None
+        resolution_event = await db_session.scalar(
+            select(ReconciliationActorAttribution).where(
+                ReconciliationActorAttribution.reconciliation_log_id == resolved_log.id
+            )
+        )
+        assert resolution_event is not None and resolution_event.action == "RESOLVED"
 
         # 5. Check rec_b: it must be automatically transitioned to EXCEPTION (unlinked)
         resp_all = await client.get("/api/v1/reconciliation/conflict_test_batch/records?status=ALL")
         all_recs = resp_all.json()["data"]["records"]
-        updated_b = next(r for r in all_recs if r["id"] == rec_b["id"])
+        updated_b = next(r for r in all_recs if r["bank_tx_id"] == rec_b["bank_tx_id"])
+        assert updated_b["id"] != rec_b["id"]
         assert updated_b["match_status"] == "EXCEPTION"
         assert updated_b["human_action"] == "AUTO_DISPLACED"
         assert updated_b["rzp_settlement_db_id"] is None
-        displaced_log = await db_session.get(ReconciliationLog, rec_b["id"])
+        original_b = await db_session.get(ReconciliationLog, rec_b["id"])
+        assert original_b is not None
+        await db_session.refresh(original_b)
+        assert original_b.match_status == "CONFLICT"
+        assert original_b.superseded and original_b.superseded_by_id == updated_b["id"]
+        displaced_log = await db_session.get(ReconciliationLog, updated_b["id"])
         assert displaced_log is not None
         await db_session.refresh(displaced_log)
         assert displaced_log.actor_id == "test:admin"
         assert displaced_log.acted_at is not None
+        displacement_event = await db_session.scalar(
+            select(ReconciliationActorAttribution).where(
+                ReconciliationActorAttribution.reconciliation_log_id == displaced_log.id
+            )
+        )
+        assert displacement_event is not None and displacement_event.action == "AUTO_DISPLACED"
 
         # 6. Test dismissing a conflict as EXCEPTION
         dismiss_csv = (
             "Date,Chq/Ref No.,Narration,Deposit Amt.,Withdrawal Amt.\n"
-            "24/08/2026,CMS002938491899,CMS/002938491899/DISMISS TEST,10000.00,0.00\n"
+            "24/08/2026,CMS002938491811,CMS/002938491811/DISMISS A,50000.00,0.00\n"
+            "24/08/2026,CMS002938491811,CMS/002938491811/DISMISS B,50000.00,0.00\n"
         )
         files2 = {"file": ("statement.csv", io.BytesIO(dismiss_csv.encode("utf-8")), "text/csv")}
         await client.post("/api/v1/bank/upload", data={"batch_id": "dismiss_batch"}, files=files2)
-        recs_resp = await client.get("/api/v1/reconciliation/dismiss_batch/records?status=ALL")
+        recs_resp = await client.get("/api/v1/reconciliation/dismiss_batch/records?status=CONFLICT")
         dismiss_target = recs_resp.json()["data"]["records"][0]
 
         dis_resp = await client.post(
@@ -233,7 +415,13 @@ async def test_conflict_locking_and_competing_resolution_flow(db_session: AsyncS
         assert dis_resp.json()["data"]["match_status"] == "EXCEPTION"
         assert dis_resp.json()["data"]["human_action"] == "DISMISSED"
         assert dis_resp.json()["data"]["rzp_settlement_db_id"] is None
-        dismissed_log = await db_session.get(ReconciliationLog, dismiss_target["id"])
+        dismissed_id = dis_resp.json()["data"]["id"]
+        original_dismissed = await db_session.get(ReconciliationLog, dismiss_target["id"])
+        assert original_dismissed is not None
+        await db_session.refresh(original_dismissed)
+        assert original_dismissed.match_status == "CONFLICT"
+        assert original_dismissed.superseded and original_dismissed.superseded_by_id == dismissed_id
+        dismissed_log = await db_session.get(ReconciliationLog, dismissed_id)
         assert dismissed_log is not None
         await db_session.refresh(dismissed_log)
         assert dismissed_log.actor_id == "test:admin"
