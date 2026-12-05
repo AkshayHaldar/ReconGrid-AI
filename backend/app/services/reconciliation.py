@@ -123,6 +123,7 @@ class ReconciliationEngine:
         Raises BatchLockedError (HTTP 423) if the batch was signed off: a closed period is never re-matched.
         """
         await ensure_batch_unlocked(self.recon_repo, batch_id)
+        await self.recon_repo.lock_human_decisions(batch_id)
         with recon_batch_duration_seconds.time():
             t_start = time.perf_counter()
             tolerance = settings.RECONCILIATION_TOLERANCE_INR
