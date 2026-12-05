@@ -199,7 +199,10 @@ async def reconcile_webhook_event(event_id: str) -> bool:
             for batch_id in batch_ids:
                 bank_txs = await bank_repo.get_all_by_batch(batch_id)
                 if bank_txs:
-                    await engine.reconcile_batch(bank_txs, all_setls, batch_id=batch_id)
+                    # Incremental, so a delivery never redoes rows a person has already decided.
+                    await engine.reconcile_batch(
+                        bank_txs, all_setls, batch_id=batch_id, incremental=True, settlement_sync=True
+                    )
             event.processing_status = "PROCESSED"
             await db.commit()
             return True
