@@ -218,10 +218,10 @@ async def test_refund_webhook_resolves_an_open_exception_but_not_a_denied_one():
         db.add_all(
             [
                 settlement("setl_refund_open", "4000.00", "UTRREFUND00001"),
-                settlement("setl_refund_no", "6000.00", "UTRREFUND00002"),
+                settlement("setl_refund_no", "5500.00", "UTRREFUND00002"),
             ]
         )
-        rows = [bank_row("open", "3500.00", "UTRREFUND00001"), bank_row("denied", "5500.00", "UTRREFUND00002")]
+        rows = [bank_row("open", "3500.00", "UTRREFUND00001"), bank_row("denied", "5500.00")]  # no UTR: only suggested
         db.add_all(rows)
         await db.flush()
         settlements = await SettlementRepository(db).get_all()
@@ -230,7 +230,7 @@ async def test_refund_webhook_resolves_an_open_exception_but_not_a_denied_one():
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         before = await active_rows()
-        assert {log.match_status for log in before.values()} == {"EXCEPTION"}
+        assert (before["open"].match_status, before["denied"].match_status) == ("EXCEPTION", "SUGGESTED")
         response = await client.post(f"/api/v1/reconciliation/records/{before['denied'].id}/deny", json={})
         assert response.status_code == 200
         denied = snapshot((await active_rows())["denied"])
