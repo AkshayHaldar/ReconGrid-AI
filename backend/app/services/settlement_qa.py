@@ -19,6 +19,37 @@ from app.schemas.qa import QaAskResponse
 from app.services.guardrail import validate_qa_narration
 from app.utils.money import format_inr, to_decimal
 
+_NVIDIA_DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
+_LOCAL_LLM_PROVIDERS = {"ollama", "vllm"}
+_DEFAULT_LOCAL_LLM_BASE_URLS = {
+    "ollama": "http://localhost:11434/v1",
+    "vllm": "http://localhost:8000/v1",
+}
+_OPENAI_COMPAT_PROVIDERS = {"nvidia", "openai", *_LOCAL_LLM_PROVIDERS}
+
+
+def _normalized_llm_provider() -> str:
+    return (settings.LLM_PROVIDER or "").strip().lower()
+
+
+def _is_llm_configured() -> bool:
+    """Return True when the active LLM provider has credentials or targets a keyless local server."""
+    provider = _normalized_llm_provider()
+    if provider in _LOCAL_LLM_PROVIDERS:
+        return bool((settings.LLM_BASE_URL or "").strip() or _DEFAULT_LOCAL_LLM_BASE_URLS.get(provider))
+    return bool((settings.LLM_API_KEY or "").strip())
+
+
+def _resolve_openai_compat_base_url() -> str:
+    """Resolve the OpenAI-compatible base URL for cloud or local LLM backends."""
+    provider = _normalized_llm_provider()
+    configured = (settings.LLM_BASE_URL or "").strip().rstrip("/")
+    if provider in _DEFAULT_LOCAL_LLM_BASE_URLS and (not configured or configured == _NVIDIA_DEFAULT_BASE_URL):
+        return _DEFAULT_LOCAL_LLM_BASE_URLS[provider]
+    if configured:
+        return configured
+    return "https://api.openai.com/v1"
+
 
 def generate_template_fallback(log: ReconciliationLog, query: str = "") -> str:
     """Deterministic, reliable template fallback explanation when LLM is unavailable or rejected."""
@@ -801,8 +832,8 @@ class SettlementQaAgent:
 
         # 4. If still no record and no overview answer matched:
         if not source_log:
-            # If external LLM is configured, ask LLM with full project context
-            if settings.LLM_API_KEY:
+            # If external or local LLM backend is configured, ask LLM with full project context
+            if _is_llm_configured():
                 try:
                     llm_ans = await self._call_llm_general_qa(clean_query, history=history, summary=summary_metrics)
                     if llm_ans:
@@ -858,8 +889,8 @@ class SettlementQaAgent:
         guardrail_rejected = False
         final_response = ""
 
-        # Check if LLM API is configured
-        if settings.LLM_API_KEY:
+        # Check if external or local LLM backend is configured
+        if _is_llm_configured():
             try:
                 raw_llm_output = await self._call_llm_narration(clean_query, source_log, history=history)
                 is_valid, invented_tokens = validate_qa_narration(raw_llm_output, source_log)
@@ -952,16 +983,26 @@ class SettlementQaAgent:
                 if role in ("user", "assistant") and content:
                     messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": query})
+        return await self._post_llm_chat(system_prompt=system_prompt, messages=messages, anthropic_max_tokens=400)
 
+    async def _post_llm_chat(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        anthropic_max_tokens: int,
+    ) -> str:
+        """Send chat completion request to OpenAI-compatible (cloud or Ollama/vLLM) or Anthropic endpoint."""
+        provider = _normalized_llm_provider()
         async with httpx.AsyncClient(timeout=15.0) as client:
-            if settings.LLM_PROVIDER in ("nvidia", "openai") or settings.LLM_BASE_URL:
-                url = f"{settings.LLM_BASE_URL.rstrip('/')}/chat/completions"
+            if provider in _OPENAI_COMPAT_PROVIDERS or (provider != "anthropic" and settings.LLM_BASE_URL):
+                url = f"{_resolve_openai_compat_base_url()}/chat/completions"
+                headers = {"Content-Type": "application/json"}
+                if settings.LLM_API_KEY:
+                    headers["Authorization"] = f"Bearer {settings.LLM_API_KEY}"
                 resp = await client.post(
                     url,
-                    headers={
-                        "Authorization": f"Bearer {settings.LLM_API_KEY}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=headers,
                     json={
                         "model": settings.LLM_MODEL,
                         "messages": messages,
@@ -973,25 +1014,25 @@ class SettlementQaAgent:
                     data = resp.json()
                     return data["choices"][0]["message"]["content"].strip()
                 raise RuntimeError(f"LLM API error: {resp.status_code} {resp.text}")
-            else:
-                resp = await client.post(
-                    "https://api.anthropic.com/v1/messages",
-                    headers={
-                        "x-api-key": settings.LLM_API_KEY,
-                        "anthropic-version": "2023-06-01",
-                        "content-type": "application/json",
-                    },
-                    json={
-                        "model": settings.LLM_MODEL,
-                        "max_tokens": 400,
-                        "system": system_prompt,
-                        "messages": [m for m in messages if m["role"] != "system"],
-                    },
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return data["content"][0]["text"].strip()
-                raise RuntimeError(f"LLM API error: {resp.status_code} {resp.text}")
+
+            resp = await client.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": settings.LLM_API_KEY,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json={
+                    "model": settings.LLM_MODEL,
+                    "max_tokens": anthropic_max_tokens,
+                    "system": system_prompt,
+                    "messages": [m for m in messages if m["role"] != "system"],
+                },
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return data["content"][0]["text"].strip()
+            raise RuntimeError(f"LLM API error: {resp.status_code} {resp.text}")
 
     async def _call_llm_narration(
         self,
@@ -999,7 +1040,7 @@ class SettlementQaAgent:
         log: ReconciliationLog,
         history: list | None = None,
     ) -> str:
-        """Invokes external LLM to narrate facts strictly without computing, preserving conversational context."""
+        """Invokes external or local LLM to narrate facts strictly without computing, preserving context."""
         system_prompt = (
             "You are ReconGrid AI's Settlement Explainer for Chartered Accountants.\n"
             "Explain this existing computed reconciliation result in clear, professional language.\n"
@@ -1026,43 +1067,4 @@ class SettlementQaAgent:
                     messages.append({"role": role, "content": content})
 
         messages.append({"role": "user", "content": query})
-
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            if settings.LLM_PROVIDER in ("nvidia", "openai") or settings.LLM_BASE_URL:
-                url = f"{settings.LLM_BASE_URL.rstrip('/')}/chat/completions"
-                resp = await client.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {settings.LLM_API_KEY}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": settings.LLM_MODEL,
-                        "messages": messages,
-                        "max_tokens": 512,
-                        "temperature": 0.2,
-                    },
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return data["choices"][0]["message"]["content"].strip()
-                raise RuntimeError(f"LLM API error: {resp.status_code} {resp.text}")
-            else:
-                resp = await client.post(
-                    "https://api.anthropic.com/v1/messages",
-                    headers={
-                        "x-api-key": settings.LLM_API_KEY,
-                        "anthropic-version": "2023-06-01",
-                        "content-type": "application/json",
-                    },
-                    json={
-                        "model": settings.LLM_MODEL,
-                        "max_tokens": 300,
-                        "system": system_prompt,
-                        "messages": [m for m in messages if m["role"] != "system"],
-                    },
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return data["content"][0]["text"].strip()
-                raise RuntimeError(f"LLM API error: {resp.status_code} {resp.text}")
+        return await self._post_llm_chat(system_prompt=system_prompt, messages=messages, anthropic_max_tokens=300)
