@@ -249,7 +249,9 @@ async def _append_decision(
     try:
         successors = await repo.append_decisions([(log, changes), *(displaced or [])])
     except StaleDecisionError as error:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Record changed. Refresh the ledger.") from error
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Record changed. Refresh the ledger."
+        ) from error
     successor = await repo.get_by_id(successors[0].id)
     assert successor is not None
     return ApiResponse.ok(_map_log_to_item(successor))
@@ -266,10 +268,15 @@ async def approve_suggested_match(
     log = await _active_decision(repo, record_id)
     if log.match_status != "SUGGESTED":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only suggestions can be approved.")
-    if log.rzp_settlement_id and await repo.has_other_settlement_claim(log, log.rzp_settlement_id, include_suggestions=True):
+    if log.rzp_settlement_id and await repo.has_other_settlement_claim(
+        log, log.rzp_settlement_id, include_suggestions=True
+    ):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Another record claims the same settlement.")
     return await _append_decision(
-        repo, log, match_status="MATCHED", human_action="APPROVED",
+        repo,
+        log,
+        match_status="MATCHED",
+        human_action="APPROVED",
         diagnostic_note=f"{log.diagnostic_note} [Approved by CA{': ' + action_req.note if action_req.note else ''}]",
     )
 
@@ -286,7 +293,9 @@ async def batch_approve_suggested_matches(
     try:
         count = await repo.batch_approve_suggestions(batch_id, request.min_confidence)
     except StaleDecisionError as error:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Records changed. Refresh the ledger.") from error
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Records changed. Refresh the ledger."
+        ) from error
     return ApiResponse.ok(BatchApproveResponse(approved_count=count, batch_id=batch_id))
 
 
@@ -302,7 +311,11 @@ async def deny_suggested_match(
     if log.match_status != "SUGGESTED":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only suggestions can be denied.")
     return await _append_decision(
-        repo, log, match_status="EXCEPTION", human_action="DENIED", diagnostic_type="UNRESOLVED",
+        repo,
+        log,
+        match_status="EXCEPTION",
+        human_action="DENIED",
+        diagnostic_type="UNRESOLVED",
         diagnostic_note=f"Human CA rejected suggestion{': ' + action_req.note if action_req.note else ''}",
     )
 
@@ -333,7 +346,11 @@ async def revert_human_action(
     if diagnostic_type == "UNRESOLVED" and log.rzp_settlement_id is not None:
         diagnostic_type = {"TIER_0": "DATE_AMOUNT_FALLBACK", "TIER_2": "FUZZY_MATCH"}.get(log.match_tier, "EXACT_MATCH")
     return await _append_decision(
-        repo, log, match_status="SUGGESTED", human_action=None, diagnostic_type=diagnostic_type,
+        repo,
+        log,
+        match_status="SUGGESTED",
+        human_action=None,
+        diagnostic_type=diagnostic_type,
         diagnostic_note=f"{log.diagnostic_note} [Reverted by CA{': ' + action_req.note if action_req.note else ''}]",
     )
 
@@ -358,8 +375,14 @@ async def resolve_conflict(
 
     if chosen_setl_id.upper() in {"NONE", "DISMISS", "UNLINK", "EXCEPTION"}:
         return await _append_decision(
-            repo, log, match_status="EXCEPTION", human_action="DISMISSED", diagnostic_type="UNRESOLVED",
-            rzp_settlement_id=None, confidence_score=None, delta_amount=bank_amt,
+            repo,
+            log,
+            match_status="EXCEPTION",
+            human_action="DISMISSED",
+            diagnostic_type="UNRESOLVED",
+            rzp_settlement_id=None,
+            confidence_score=None,
+            delta_amount=bank_amt,
             diagnostic_note=f"Conflict dismissed by CA: unlinked from settlement.{note}",
         )
 
@@ -369,25 +392,39 @@ async def resolve_conflict(
     if target_setl is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Settlement not found")
     if await repo.has_other_settlement_claim(log, target_setl.id, include_suggestions=False):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Another record already matches this settlement.")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Another record already matches this settlement."
+        )
 
     bank_ref = (log.bank_transaction.utr or f"ID:{log.bank_tx_id[:8]}") if log.bank_transaction else log.id
     competing_logs = await repo.get_competing_conflict_logs(log.batch_id, target_setl.id, log.id)
     displaced: list[tuple[ReconciliationLog, dict[str, object]]] = [
-        (comp, {
-            "match_status": "EXCEPTION", "human_action": "AUTO_DISPLACED", "diagnostic_type": "UNRESOLVED",
-            "rzp_settlement_id": None, "confidence_score": None,
-            "delta_amount": to_decimal(comp.bank_transaction.amount) if comp.bank_transaction else to_decimal(0),
-            "diagnostic_note": (
-                f"Settlement {target_setl.settlement_id} was manually allocated to bank row ({bank_ref}). "
-                "Transferred to EXCEPTION for separate audit."
-            ),
-        })
+        (
+            comp,
+            {
+                "match_status": "EXCEPTION",
+                "human_action": "AUTO_DISPLACED",
+                "diagnostic_type": "UNRESOLVED",
+                "rzp_settlement_id": None,
+                "confidence_score": None,
+                "delta_amount": to_decimal(comp.bank_transaction.amount) if comp.bank_transaction else to_decimal(0),
+                "diagnostic_note": (
+                    f"Settlement {target_setl.settlement_id} was manually allocated to bank row ({bank_ref}). "
+                    "Transferred to EXCEPTION for separate audit."
+                ),
+            },
+        )
         for comp in competing_logs
     ]
     return await _append_decision(
-        repo, log, displaced=displaced, rzp_settlement_id=target_setl.id, match_status="MATCHED",
-        human_action="RESOLVED", confidence_score=1.00, delta_amount=abs(bank_amt - to_decimal(target_setl.amount)),
+        repo,
+        log,
+        displaced=displaced,
+        rzp_settlement_id=target_setl.id,
+        match_status="MATCHED",
+        human_action="RESOLVED",
+        confidence_score=1.00,
+        delta_amount=abs(bank_amt - to_decimal(target_setl.amount)),
         diagnostic_note=f"Conflict manually resolved to {target_setl.settlement_id}.{note}",
     )
 

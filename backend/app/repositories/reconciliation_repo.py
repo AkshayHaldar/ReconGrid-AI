@@ -88,11 +88,13 @@ class ReconciliationRepository:
 
     async def lock_human_decisions(self, batch_id: str) -> None:
         if self.session.get_bind().dialect.name == "postgresql":
-            await self.session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:batch))"),
-                                       {"batch": f"recon-audit:{batch_id}"})
+            await self.session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:batch))"), {"batch": f"recon-audit:{batch_id}"}
+            )
 
     async def append_decisions(
-        self, transitions: Sequence[tuple[ReconciliationLog, dict[str, object]]],
+        self,
+        transitions: Sequence[tuple[ReconciliationLog, dict[str, object]]],
     ) -> list[ReconciliationLog]:
         """Supersede parents, then append their successors in the same transaction."""
         replacements = {}
@@ -127,19 +129,24 @@ class ReconciliationRepository:
             }
         return await self.add_logs_bulk([replacements[current.id] for current, _ in transitions])
 
-    async def has_other_settlement_claim(self, current: ReconciliationLog, settlement_id: str, *, include_suggestions: bool) -> bool:
+    async def has_other_settlement_claim(
+        self, current: ReconciliationLog, settlement_id: str, *, include_suggestions: bool
+    ) -> bool:
         statuses = ("MATCHED", "SUGGESTED") if include_suggestions else ("MATCHED",)
-        return await self.session.scalar(
-            select(ReconciliationLog.id)
-            .where(
-                ReconciliationLog.batch_id == current.batch_id,
-                ReconciliationLog.rzp_settlement_id == settlement_id,
-                ReconciliationLog.superseded.is_(False),
-                ReconciliationLog.match_status.in_(statuses),
-                ReconciliationLog.id != current.id,
+        return (
+            await self.session.scalar(
+                select(ReconciliationLog.id)
+                .where(
+                    ReconciliationLog.batch_id == current.batch_id,
+                    ReconciliationLog.rzp_settlement_id == settlement_id,
+                    ReconciliationLog.superseded.is_(False),
+                    ReconciliationLog.match_status.in_(statuses),
+                    ReconciliationLog.id != current.id,
+                )
+                .limit(1)
             )
-            .limit(1)
-        ) is not None
+            is not None
+        )
 
     async def batch_approve_suggestions(self, batch_id: str, min_confidence: float) -> int:
         """Append approvals for suggestions with no competing settlement claim."""
@@ -156,21 +163,27 @@ class ReconciliationRepository:
             .group_by(ReconciliationLog.rzp_settlement_id)
             .having(func.count() > 1)
         )
-        stmt = (
-            select(ReconciliationLog)
-            .where(
-                ReconciliationLog.batch_id == batch_id,
-                ReconciliationLog.match_status == "SUGGESTED",
-                ReconciliationLog.confidence_score >= min_confidence,
-                ReconciliationLog.superseded.is_(False),
-                or_(ReconciliationLog.rzp_settlement_id.is_(None), ReconciliationLog.rzp_settlement_id.not_in(competing)),
-            )
+        stmt = select(ReconciliationLog).where(
+            ReconciliationLog.batch_id == batch_id,
+            ReconciliationLog.match_status == "SUGGESTED",
+            ReconciliationLog.confidence_score >= min_confidence,
+            ReconciliationLog.superseded.is_(False),
+            or_(ReconciliationLog.rzp_settlement_id.is_(None), ReconciliationLog.rzp_settlement_id.not_in(competing)),
         )
         candidates = (await self.session.scalars(stmt)).all()
-        decisions = await self.append_decisions([
-            (row, {"match_status": "MATCHED", "human_action": "APPROVED", "diagnostic_note": row.diagnostic_note + suffix})
-            for row in candidates
-        ])
+        decisions = await self.append_decisions(
+            [
+                (
+                    row,
+                    {
+                        "match_status": "MATCHED",
+                        "human_action": "APPROVED",
+                        "diagnostic_note": row.diagnostic_note + suffix,
+                    },
+                )
+                for row in candidates
+            ]
+        )
         return len(decisions)
 
     async def stream_chain_rows(self, batch_id: str) -> AsyncIterator[Row[Any]]:
