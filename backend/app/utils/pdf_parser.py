@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import re
+from collections import Counter
 from decimal import Decimal
 from typing import Any
 
@@ -13,7 +14,8 @@ import pypdf
 
 from app.core.config import settings
 from app.core.logging import logger
-from app.utils.csv_parser import compute_row_hash, extract_utr_from_text, parse_flexible_date
+from app.utils.balance_check import find_balance_column, parse_balance
+from app.utils.csv_parser import compute_row_hash, extract_utr_from_text, occurrence_row_hash, parse_flexible_date
 from app.utils.money import parse_amount_and_direction, to_decimal
 
 # Known Indian Bank Password Formats / Patterns Guide
@@ -178,6 +180,11 @@ class BankPdfParser:
             logger.error("pdf_parse_error", error=str(e))
             raise ValueError(f"Failed to extract bank transactions from PDF: {e!s}")
 
+        # Counted over the whole file, so identical rows on different pages stay separate transactions.
+        seen_hashes: Counter[str] = Counter()
+        for row in parsed_rows:
+            row["row_hash"] = occurrence_row_hash(row["row_hash"], seen_hashes)
+
         return parsed_rows
 
     @classmethod
@@ -208,6 +215,8 @@ class BankPdfParser:
 
             if header_idx == -1:
                 continue
+
+            balance_idx = find_balance_column([str(cell or "") for cell in table[header_idx]])
 
             # Parse data rows below the header
             for row_offset, row in enumerate(table[header_idx + 1 :]):
@@ -258,6 +267,7 @@ class BankPdfParser:
                     continue
 
                 row_hash = compute_row_hash(parsed_date, amount, direction, utr, description)
+                raw_balance = clean_cells[balance_idx] if (balance_idx is not None and balance_idx < len(clean_cells)) else ""
 
                 results.append(
                     {
@@ -267,6 +277,7 @@ class BankPdfParser:
                         "amount": amount,
                         "direction": direction,
                         "utr": utr if utr else None,
+                        "balance": parse_balance(raw_balance),
                         "description": description,
                         "raw_csv_row": {
                             "date": raw_date,

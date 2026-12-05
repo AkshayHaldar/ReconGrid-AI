@@ -20,6 +20,7 @@ import {
   Table,
 } from "lucide-react";
 import { uploadBankStatement, fetchBankPasswordHints, API_BASE } from "@/lib/api";
+import { formatBalanceWarning } from "@/lib/formatters";
 import {
   parseCsvLines,
   detectCsvHeaderAndRows,
@@ -96,6 +97,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
   const [isPasswordError, setIsPasswordError] = useState(false);
+  // Set when the statement was imported but its balances do not add up; keeps the modal open.
+  const [balanceWarning, setBalanceWarning] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const passwordInputRef = useRef<HTMLInputElement>(null);
 
@@ -125,6 +128,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, onClose]);
+
+  useEffect(() => {
+    if (!isOpen) setBalanceWarning(null);
+  }, [isOpen]);
 
   useEffect(() => {
     if (isOpen) {
@@ -162,6 +169,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
     // Reset previous file state immediately to avoid stale mappings if file is unreadable (Finding A)
     setFile(selected);
+    setBalanceWarning(null);
     setError(null);
     setValidationErrors([]);
     setIsPasswordError(false);
@@ -309,6 +317,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     }
 
     setUploading(true);
+    setBalanceWarning(null);
     setError(null);
     setValidationErrors([]);
     setIsPasswordError(false);
@@ -347,9 +356,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         }
       }
 
-      await uploadBankStatement(file, batchId, password, customMappings);
+      const result = await uploadBankStatement(file, batchId, password, customMappings);
       onUploadSuccess();
-      onClose();
+      const warning = formatBalanceWarning(result?.balance_check);
+      if (warning) {
+        setBalanceWarning(warning);
+      } else {
+        onClose();
+      }
     } catch (err: any) {
       const isPwdReq =
         err.code === "PASSWORD_REQUIRED" ||
@@ -825,6 +839,20 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             </div>
           </div>
 
+          {/* Statement imported, but opening + credits - debits differs from the closing balance */}
+          {balanceWarning && (
+            <div
+              role="alert"
+              className="p-3 bg-amber-950/30 border border-amber-800/70 rounded-xl text-amber-200 flex items-start gap-2.5 text-xs animate-in fade-in"
+            >
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 flex-1">
+                <p className="font-bold text-amber-300">Statement imported, balance check failed</p>
+                <p className="text-amber-200/90 leading-tight">{balanceWarning}</p>
+              </div>
+            </div>
+          )}
+
           {/* Error Message */}
           {error && (
             <div className="p-3 bg-rose-950/40 border border-rose-800/80 rounded-xl text-rose-200 flex items-start gap-2.5 text-xs animate-in fade-in">
@@ -852,7 +880,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             onClick={onClose}
             className="w-full sm:w-auto px-4 py-2 bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-neutral-300 rounded-md transition text-center cursor-pointer"
           >
-            Cancel
+            {balanceWarning ? "Close" : "Cancel"}
           </button>
           <button
             onClick={handleSubmit}

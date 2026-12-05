@@ -3,13 +3,21 @@
  */
 export function formatINR(val: string | number | null | undefined): string {
   if (val === null || val === undefined || val === "") return "₹ 0.00";
-  const num = typeof val === "string" ? parseFloat(val.replace(/,/g, "")) : val;
-  if (isNaN(num)) return "₹ 0.00";
-
-  const isNegative = num < 0;
-  const absNum = Math.abs(num);
-  const fixed = absNum.toFixed(2);
-  const [intPart, decPart] = fixed.split(".");
+  let isNegative: boolean;
+  let intPart: string;
+  let decPart: string;
+  // The API sends money as decimal strings with two places. Those are formatted digit by digit,
+  // because a JS number cannot hold the paise of very large amounts.
+  const exact = typeof val === "string" ? /^(-?)0*(\d+)\.(\d{2})$/.exec(val.trim()) : null;
+  if (exact) {
+    [, , intPart, decPart] = exact;
+    isNegative = exact[1] === "-" && /[1-9]/.test(intPart + decPart);
+  } else {
+    const num = typeof val === "string" ? parseFloat(val.replace(/,/g, "")) : val;
+    if (isNaN(num)) return "₹ 0.00";
+    isNegative = num < 0;
+    [intPart, decPart] = Math.abs(num).toFixed(2).split(".");
+  }
 
   let formattedInt = "";
   if (intPart.length <= 3) {
@@ -130,4 +138,18 @@ export function formatFiscalPeriod(date?: string | Date | null): string {
   const twoDigits = (n: number) => String(n % 100).padStart(2, "0");
 
   return `${MONTH_NAMES[month]} ${year} Close (FY ${twoDigits(startYear)}-${twoDigits(startYear + 1)})`;
+}
+
+/**
+ * Warning text for an upload whose balances do not add up, or null when there is nothing to report.
+ */
+export function formatBalanceWarning(
+  check: { is_balanced: boolean; expected_closing_balance: string; closing_balance: string } | null | undefined
+): string | null {
+  if (!check || check.is_balanced) return null;
+  return (
+    `Opening balance plus credits minus debits gives ${formatINR(check.expected_closing_balance)}, ` +
+    `but the statement closes at ${formatINR(check.closing_balance)}. ` +
+    "A transaction may be missing or may not have been read."
+  );
 }
