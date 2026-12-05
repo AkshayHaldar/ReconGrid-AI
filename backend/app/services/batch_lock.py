@@ -87,7 +87,14 @@ def evaluate_preflight(summary: dict) -> PreflightResult:
     exceptions = summary["exception_count"]
     suggested = summary["suggested_count"]
     # Counts as well as the amount, matching is_in_balance: an open zero-value row adds nothing to the variance.
-    balanced = records > 0 and variance == Decimal("0.00") and exceptions == 0 and suggested == 0
+    balanced = (
+        records > 0
+        and variance == Decimal("0.00")
+        and exceptions == 0
+        and suggested == 0
+        and conflicts == 0
+        and pending == 0
+    )
 
     if records == 0:
         balance_detail = "The batch has no records to close."
