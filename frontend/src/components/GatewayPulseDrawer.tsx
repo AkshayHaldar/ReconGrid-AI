@@ -1,16 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { X, Activity, AlertTriangle, ChevronRight, ChevronDown, RefreshCw, ShieldCheck, ShieldX } from "lucide-react";
+import { X, Activity, AlertTriangle, ChevronRight, ChevronDown, RefreshCw, RotateCcw, ShieldCheck, ShieldX } from "lucide-react";
 import { GatewayHealth, WebhookEventItem } from "@/lib/types";
-import { fetchRecentWebhookEvents } from "@/lib/api";
+import { fetchRecentWebhookEvents, retryWebhookEvent } from "@/lib/api";
 import {
   GATEWAY_POLL_MS,
+  canRetryWebhook,
   formatEventTimestamp,
   formatRelative,
   hasMalformedPayload,
   hasSignatureFailure,
   ingestionLabel,
+  markRetryQueued,
   rawBodyOf,
+  retryLine,
   signatureLabel,
+  type RetryNotice,
 } from "@/lib/gatewayPulse";
 
 interface GatewayPulseDrawerProps {
@@ -82,12 +86,17 @@ const INGESTION_STYLE: Record<WebhookEventItem["ingestion_status"], string> = {
   REJECTED: "text-red-300 bg-red-950/50 border-red-800/60",
 };
 
-const EventRow: React.FC<{ event: WebhookEventItem; expanded: boolean; onToggle: () => void }> = ({
-  event,
-  expanded,
-  onToggle,
-}) => {
+const EventRow: React.FC<{
+  event: WebhookEventItem;
+  expanded: boolean;
+  onToggle: () => void;
+  onRetry: () => void;
+  retrying: boolean;
+  retryDisabled: boolean;
+  notice: RetryNotice | null;
+}> = ({ event, expanded, onToggle, onRetry, retrying, retryDisabled, notice }) => {
   const rawBody = rawBodyOf(event.payload);
+  const line = retryLine(event, notice);
   return (
     <li className="border border-[#1e222d] rounded-md bg-[#111318]">
       <button
@@ -131,6 +140,26 @@ const EventRow: React.FC<{ event: WebhookEventItem; expanded: boolean; onToggle:
         </div>
       </button>
 
+      {(canRetryWebhook(event) || line) && (
+        <div className="px-3 pb-3 pl-[34px] flex items-center justify-between gap-2 text-[11px] font-mono">
+          <p role="status" className={line?.isError ? "text-red-300" : "text-neutral-400"}>
+            {line?.text}
+          </p>
+          {canRetryWebhook(event) && (
+            <button
+              type="button"
+              onClick={onRetry}
+              disabled={retryDisabled}
+              aria-label={`Retry webhook ${event.event_id}`}
+              className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-neutral-700 bg-neutral-800 hover:bg-neutral-700 disabled:opacity-50 text-neutral-100 transition cursor-pointer"
+            >
+              <RotateCcw className={`w-3 h-3 ${retrying ? "animate-spin" : ""}`} />
+              {retrying ? "Retrying..." : "Retry"}
+            </button>
+          )}
+        </div>
+      )}
+
       {expanded && (
         <div className="px-3 pb-3 space-y-2 border-t border-[#1e222d] pt-2">
           <dl className="grid grid-cols-[88px_1fr] gap-y-1 text-[11px] font-mono">
@@ -168,6 +197,8 @@ export const GatewayPulseDrawer: React.FC<GatewayPulseDrawerProps> = ({ open, he
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [retryNotice, setRetryNotice] = useState<RetryNotice | null>(null);
 
   // Only the newest request may update state, so a slow older response cannot overwrite fresher rows.
   const latestRequest = useRef(0);
@@ -187,6 +218,22 @@ export const GatewayPulseDrawer: React.FC<GatewayPulseDrawerProps> = ({ open, he
       if (!signal?.aborted && requestId === latestRequest.current) setLoading(false);
     }
   }, []);
+
+  const retry = async (eventId: string) => {
+    setRetryingId(eventId);
+    setRetryNotice(null);
+    try {
+      await retryWebhookEvent(eventId);
+      // Show the queued state even if the reload below cannot reach the server.
+      setEvents((rows) => markRetryQueued(rows, eventId));
+      setRetryNotice({ eventId });
+    } catch (e) {
+      setRetryNotice({ eventId, error: e instanceof Error ? e.message : "Failed to retry the webhook" });
+    }
+    // Either way the row may have changed on the server.
+    await load();
+    setRetryingId(null);
+  };
 
   // Fetch when opened, then keep it fresh at the same pace as the header pulse.
   useEffect(() => {
@@ -284,6 +331,10 @@ export const GatewayPulseDrawer: React.FC<GatewayPulseDrawerProps> = ({ open, he
                 event={event}
                 expanded={expandedId === event.event_id}
                 onToggle={() => setExpandedId(expandedId === event.event_id ? null : event.event_id)}
+                onRetry={() => retry(event.event_id)}
+                retrying={retryingId === event.event_id}
+                retryDisabled={retryingId !== null}
+                notice={retryNotice}
               />
             ))}
           </ul>

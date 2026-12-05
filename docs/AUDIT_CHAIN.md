@@ -36,6 +36,10 @@ On the first broken row it stops and reports it:
 
 `GET /api/v1/reconciliation/{batch_id}/audit-certificate` downloads a JSON Audit Compliance Certificate containing the verification result, `content_sha256` of the certificate body and, when `AUDIT_SIGNING_KEY` is set, an HMAC-SHA256 `signature` over the same canonical body. Without the key the certificate is unsigned (`"signed": false`). PDF output is not implemented.
 
+## In the dashboard
+
+**Verify audit chain**, above the summary cards, runs the check for the selected bank batch. The badge next to it opens the details (`verified_records / total_records`, `chain_head`, and `failed_at_id` with the reason on a mismatch) and **Download Certificate (.json)**. The result is a snapshot of the moment it was run; verify again after the ledger changes. The certificate is built by a fresh verification at download time.
+
 ## Limits
 
 * The chain is unkeyed SHA-256. Someone who knows the algorithm and has write access can recompute hashes for a row they edit. Store the `chain_head` (or the signed certificate) outside the database at period close to make that visible.

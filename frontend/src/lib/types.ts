@@ -191,3 +191,21 @@ export interface WebhookEventItem {
   processing_status: string;
   payload: Record<string, unknown>;
 }
+
+export interface WebhookAck {
+  status: string;
+  event_id: string | null;
+  action_taken: string;
+}
+
+export interface AuditChainResult {
+  status: "VERIFIED" | "COMPROMISED";
+  tampered: boolean;
+  total_records: number;
+  verified_records: number;
+  chain_head: string | null;
+  failed_at_id: string | null;
+  expected_hash: string | null;
+  actual_hash: string | null;
+  reason: string | null;
+}

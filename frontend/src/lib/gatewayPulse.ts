@@ -73,6 +73,45 @@ export function formatEventTimestamp(iso: string | null | undefined): string {
   });
 }
 
+/** The server only takes a retry for an event whose reconciliation failed. */
+export function canRetryWebhook(event: Pick<WebhookEventItem, "processing_status">): boolean {
+  return event.processing_status === "FAILED";
+}
+
+/**
+ * Rows after the server accepted a retry of `eventId`. Both statuses change, the way the server reports a queued
+ * settlement event, so the row does not keep its "Reconciliation Failed" badge if the reload cannot reach the server.
+ */
+export function markRetryQueued<T extends Pick<WebhookEventItem, "event_id" | "processing_status" | "ingestion_status">>(
+  rows: T[],
+  eventId: string
+): T[] {
+  return rows.map((r) =>
+    r.event_id === eventId ? { ...r, processing_status: "QUEUED", ingestion_status: "RECONCILIATION_TRIGGERED" } : r
+  );
+}
+
+/** Outcome of an operator retry, kept per row until the next retry. `error` is set when the request itself was refused. */
+export interface RetryNotice {
+  eventId: string;
+  error?: string;
+}
+
+/** The line under a webhook row, or null when there is nothing to say. */
+export function retryLine(
+  event: Pick<WebhookEventItem, "event_id" | "processing_status">,
+  notice: RetryNotice | null
+): { text: string; isError: boolean } | null {
+  const own = notice?.eventId === event.event_id ? notice : null;
+  if (own?.error) return { text: own.error, isError: true };
+  if (event.processing_status === "QUEUED") return { text: "Queued for reconciliation.", isError: false };
+  if (!own) return null;
+  if (event.processing_status === "FAILED") {
+    return { text: "Retried, but reconciliation failed again. Check the server logs.", isError: true };
+  }
+  return event.processing_status === "PROCESSED" ? { text: "Retry succeeded.", isError: false } : null;
+}
+
 /** Events arrive newest first. A refusal only counts until a verified delivery has come in after it. */
 function refusedSinceLastVerified(events: WebhookEventItem[], status: WebhookSignatureStatus): boolean {
   for (const e of events) {
