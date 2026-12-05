@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { observedBlockSize } from "@/lib/rowMeasure";
+import { revealDelta } from "@/lib/ledgerShortcuts";
 import { useVirtualizer, Virtualizer } from "@tanstack/react-virtual";
 import {
   Check,
@@ -26,6 +27,8 @@ import { LedgerSort } from "@/lib/api";
 
 interface ReconciliationTableProps {
   records: ReconciliationRecordItem[];
+  /** Row picked with J/K on the dashboard; it is outlined and kept in view. */
+  focusedRecordId?: string | null;
   /** Ask the table to scroll a record into view; bump `nonce` to repeat a jump. */
   scrollRequest?: { id: string; nonce: number } | null;
   onScrollConsumed?: (nonce: number) => void;
@@ -52,6 +55,31 @@ const ROW_HEIGHT = 53;
 // An empty <tr> with only a height collapses to 0 in WebKit; the spacer needs a real cell spanning every column.
 const SPACER_COLSPAN = 9;
 
+// Gap kept between a keyboard-focused row and the edge it is scrolled to.
+const REVEAL_GAP = 8;
+// Attempts (50 ms apart) to align a row the virtualizer has not mounted yet.
+const REVEAL_TRIES = 10;
+// Second alignment pass once layout above the ledger has settled.
+const REVEAL_SETTLE_MS = 300;
+
+/**
+ * Scrolls a row fully into view below both sticky headers: the ledger's own
+ * <thead> inside the scroll box, and the app header on the page. Their heights
+ * change with the viewport width, so they are measured, not hard coded.
+ */
+function revealRow(row: HTMLElement, scrollBox: HTMLElement) {
+  const box = scrollBox.getBoundingClientRect();
+  const headHeight = scrollBox.querySelector("thead")?.getBoundingClientRect().height ?? 0;
+  let rect = row.getBoundingClientRect();
+  scrollBox.scrollTop += revealDelta(rect.top, rect.bottom, box.top + headHeight, box.bottom);
+
+  const appHeader = document.querySelector("header");
+  const pinned = appHeader && ["sticky", "fixed"].includes(getComputedStyle(appHeader).position);
+  const pageTop = pinned ? appHeader.getBoundingClientRect().bottom : 0;
+  rect = row.getBoundingClientRect();
+  window.scrollBy(0, revealDelta(rect.top, rect.bottom, pageTop + REVEAL_GAP, window.innerHeight - REVEAL_GAP));
+}
+
 // Skip the synchronous getBoundingClientRect() the default measurer does when a
 // row mounts (it forces a table layout per row while scrolling). The
 // ResizeObserver entry arrives right after mount with the real size, so until
@@ -71,6 +99,7 @@ interface LedgerRowProps {
   r: ReconciliationRecordItem;
   index: number;
   isHighlighted: boolean;
+  isFocused: boolean;
   highlightNonce?: number;
   onRowMount: (id: string, node: HTMLTableRowElement | null) => void;
   isExpanded: boolean;
@@ -90,6 +119,7 @@ const LedgerRow = React.memo(function LedgerRow({
   r,
   index,
   isHighlighted,
+  isFocused,
   highlightNonce,
   onRowMount,
   isExpanded,
@@ -118,10 +148,11 @@ const LedgerRow = React.memo(function LedgerRow({
             ref={rowRef}
             id={`record-${r.id}`}
             aria-rowindex={index + 2}
+            aria-current={isFocused ? "true" : undefined}
             onClick={() => onToggle(r.id)}
             className={`border-b border-[#161922] hover:bg-[#141720] cursor-pointer transition-colors duration-100 ${
               index % 2 === 0 ? "table-row-even" : "table-row-odd"
-            } ${isHighlighted ? "citation-highlight" : ""} ${
+            } ${isHighlighted ? "citation-highlight" : ""} ${isFocused ? "ledger-row-focused" : ""} ${
               isDebit ? "bg-rose-950/20 hover:bg-rose-950/30" : ""
             }`}
           >
@@ -412,6 +443,7 @@ const LedgerRow = React.memo(function LedgerRow({
 
 export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
   records,
+  focusedRecordId = null,
   scrollRequest,
   onScrollConsumed,
   onApprove,
@@ -427,6 +459,7 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
   const [sortField, setSortField] = useState<SortField>("date");
   const [sortOrder, setSortOrder] = useState<SortOrder>("desc");
   const scrollRef = useRef<HTMLDivElement>(null);
+  const scrolledFocus = useRef<string | null>(null);
   const pendingScroll = useRef<{ id: string; nonce: number; positioned: boolean } | null>(null);
   const lastScrollNonce = useRef<number | null>(null);
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -529,6 +562,51 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
     virtualizer.scrollToIndex(index, { align: "center" });
     onRowMount(pending.id, document.getElementById(`record-${pending.id}`) as HTMLTableRowElement | null);
   }, [scrollRequest, sortedRecords, virtualizer, onRowMount]);
+
+  // Keep the keyboard-focused row on screen. Only scroll when focus moves (or
+  // after a reload remounts the table), so loading the next page or scrolling
+  // with the mouse does not pull the view back to the focused row.
+  useEffect(() => {
+    if (!focusedRecordId) {
+      scrolledFocus.current = null;
+      return;
+    }
+    if (scrolledFocus.current === focusedRecordId) return;
+    const index = sortedRecords.findIndex((r) => r.id === focusedRecordId);
+    if (index < 0) return;
+    // Marked as done only once the row was really revealed: right after a
+    // reload remounts the table the row is not rendered yet, and the next
+    // render may cancel the retries below before they succeed.
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    const align = () => {
+      const row = document.getElementById(`record-${focusedRecordId}`);
+      if (!row || !scrollRef.current) return false;
+      revealRow(row, scrollRef.current);
+      return true;
+    };
+    const reveal = () => {
+      if (!align()) return false;
+      scrolledFocus.current = focusedRecordId;
+      // After an approve/deny the status cards above the ledger refresh a moment
+      // later and can push the row down, so align it once more when that settles.
+      settle = setTimeout(align, REVEAL_SETTLE_MS);
+      return true;
+    };
+    let timer: ReturnType<typeof setInterval> | undefined;
+    if (!reveal()) {
+      // Not mounted by the virtualizer yet: bring it into range, then keep trying
+      // to align it for a moment (measuring can take more than one frame).
+      virtualizer.scrollToIndex(index, { align: "auto" });
+      let tries = 0;
+      timer = setInterval(() => {
+        if (reveal() || ++tries >= REVEAL_TRIES) clearInterval(timer);
+      }, 50);
+    }
+    return () => {
+      clearInterval(timer);
+      clearTimeout(settle);
+    };
+  }, [focusedRecordId, sortedRecords, virtualizer]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const lastVisibleIndex = virtualItems[virtualItems.length - 1]?.index ?? -1;
@@ -655,6 +733,7 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
                   key={r.id}
                   r={r}
                   index={vi.index}
+                  isFocused={focusedRecordId === r.id}
                   isHighlighted={activeHighlight?.id === r.id}
                   highlightNonce={activeHighlight?.id === r.id ? activeHighlight.nonce : undefined}
                   onRowMount={onRowMount}

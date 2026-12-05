@@ -39,6 +39,14 @@ const BANK_BATCH_MAP: Record<string, string> = {
 };
 
 import { useLedgerRecords } from "@/lib/useLedgerRecords";
+import {
+  canReview,
+  isTypingTarget,
+  ledgerShortcut,
+  focusAnnouncement,
+  moveFocus,
+  refocusAfterChange,
+} from "@/lib/ledgerShortcuts";
 
 interface ToastAction {
   id: string;
@@ -69,6 +77,9 @@ export default function DashboardPage() {
   const [exceptionTarget, setExceptionTarget] = useState<ReconciliationRecordItem | null>(null);
 
   const [scrollRequest, setScrollRequest] = useState<{ id: string; nonce: number } | null>(null);
+  // Row picked with J/K for keyboard review (A approves, D denies).
+  const [focusedRecordId, setFocusedRecordId] = useState<string | null>(null);
+  const focusedIndex = useRef(-1);
   const scrollNonce = useRef(0);
   const handleScrollConsumed = useCallback((nonce: number) => {
     setScrollRequest((current) => current?.nonce === nonce ? null : current);
@@ -123,6 +134,20 @@ export default function DashboardPage() {
   }, [pager, loadStatus]);
   useEffect(() => { void loadStatus().catch(() => setActionError("Unable to load dashboard status.")); }, [loadStatus]);
 
+  // A new tab, search, bank or date range starts keyboard review from the top again.
+  useEffect(() => {
+    setFocusedRecordId(null);
+    focusedIndex.current = -1;
+  }, [query]);
+
+  // Approving from the Suggested tab reloads the ledger without that row, so
+  // focus moves to the row that took its place instead of getting lost.
+  useEffect(() => {
+    const next = refocusAfterChange(records.map((r) => r.id), focusedRecordId, focusedIndex.current);
+    focusedIndex.current = next.index;
+    if (next.focusedId !== focusedRecordId) setFocusedRecordId(next.focusedId);
+  }, [records, focusedRecordId]);
+
   const openConflict = async (record: ReconciliationRecordItem) => {
     const request = ++conflictRequest.current;
     setConflictLoading(true);
@@ -159,37 +184,68 @@ export default function DashboardPage() {
     }
   }, [toast]);
 
+  // The listener is registered once, so it reads the current rows, overlays
+  // and handlers through this ref instead of a stale closure.
+  const shortcutState = useRef<{
+    records: ReconciliationRecordItem[];
+    focusedRecordId: string | null;
+    overlayOpen: boolean;
+    approve: (recordId: string) => void;
+    deny: (recordId: string) => void;
+  }>({ records: [], focusedRecordId: null, overlayOpen: false, approve: () => {}, deny: () => {} });
+
   // Global Keyboard Shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Don't intercept when typing in inputs/textareas
       const target = e.target as HTMLElement;
-      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT") {
+      if (isTypingTarget(target)) {
         if (e.key === "Escape") {
           target.blur();
         }
         return;
       }
 
-      if (e.key === "/") {
-        e.preventDefault();
-        const searchInput = document.getElementById("ledger-search-input");
-        searchInput?.focus();
-      } else if (e.key === "?") {
-        e.preventDefault();
-        setIsQaOpen((prev) => !prev);
-      } else if (e.key === "1") {
-        setActiveTab("ALL");
-      } else if (e.key === "2") {
-        setActiveTab("MATCHED");
-      } else if (e.key === "3") {
-        setActiveTab("SUGGESTED");
-      } else if (e.key === "4") {
-        setActiveTab("CONFLICT");
-      } else if (e.key === "5") {
-        setActiveTab("EXCEPTION");
-      } else if (e.key === "6") {
-        setActiveTab("PENDING_SETTLEMENT_DATA");
+      const state = shortcutState.current;
+      const shortcut = ledgerShortcut(e, {
+        // Header owns the shortcuts modal and the gateway drawer; both render as dialogs.
+        overlayOpen: state.overlayOpen || document.querySelector('[role="dialog"]') !== null,
+        rowFocused: state.focusedRecordId !== null,
+      });
+      if (!shortcut) return;
+
+      switch (shortcut.type) {
+        case "search":
+          e.preventDefault();
+          document.getElementById("ledger-search-input")?.focus();
+          break;
+        case "assistant":
+          e.preventDefault();
+          setIsQaOpen((prev) => !prev);
+          break;
+        case "tab":
+          setActiveTab(shortcut.tab);
+          break;
+        case "move": {
+          const next = moveFocus(state.records.map((r) => r.id), state.focusedRecordId, shortcut.delta);
+          if (next === null) return;
+          e.preventDefault();
+          setFocusedRecordId(next);
+          break;
+        }
+        case "clearFocus":
+          setFocusedRecordId(null);
+          break;
+        case "approve":
+        case "deny": {
+          const record = state.records.find((r) => r.id === state.focusedRecordId);
+          // Matched, conflict and exception rows have no approve/deny step: no-op.
+          if (!record || !canReview(record)) return;
+          e.preventDefault();
+          if (shortcut.type === "approve") state.approve(record.id);
+          else state.deny(record.id);
+          break;
+        }
       }
     };
 
@@ -286,6 +342,18 @@ export default function DashboardPage() {
       });
     }
   };
+
+  useEffect(() => {
+    shortcutState.current = {
+      records,
+      focusedRecordId,
+      overlayOpen: Boolean(
+        isUploadOpen || isSyncOpen || isExportOpen || isTallyConfirmOpen || conflictTarget || exceptionTarget
+      ),
+      approve: (id) => void handleApprove(id),
+      deny: (id) => void handleDeny(id),
+    };
+  });
 
   // Handle Undo from Toast
   const handleUndo = async () => {
@@ -400,6 +468,9 @@ export default function DashboardPage() {
   const cancelExportTally = useCallback(() => setIsTallyConfirmOpen(false), []);
 
   const isEmpty = Boolean(status && status.total_records === 0);
+  const focusedPosition = focusedRecordId === null ? -1 : records.findIndex((r) => r.id === focusedRecordId);
+  const focusedLabel =
+    focusedPosition < 0 ? "" : focusAnnouncement(records[focusedPosition], focusedPosition + 1, records.length);
   return (
     <div className="min-h-screen bg-[#090a0f] text-neutral-100 flex flex-col font-sans selection:bg-neutral-800 selection:text-white">
       {/* Header Navigation */}
@@ -480,6 +551,7 @@ export default function DashboardPage() {
                 onRetry={pager.retry}
                 serverSort={{ field: sort, order: direction }}
                 onSortChange={(field, order) => { setSort(field); setDirection(order); setAnchorId(undefined); }}
+                focusedRecordId={focusedRecordId}
                 scrollRequest={scrollRequest}
                 onScrollConsumed={handleScrollConsumed}
                 onApprove={handleApprove}
@@ -491,6 +563,11 @@ export default function DashboardPage() {
             </>
          )}
       </main>
+      {/* Screen readers hear which row A / D will act on as J / K move it */}
+      <div aria-live="polite" aria-atomic="true" className="sr-only" data-testid="ledger-focus-announcer">
+        {focusedLabel}
+      </div>
+
       {/* Slide-out Settlement Q&A Copilot Panel */}
       <SettlementQaPanel
         isOpen={isQaOpen}

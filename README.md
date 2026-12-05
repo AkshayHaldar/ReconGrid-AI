@@ -403,7 +403,7 @@ If you want to contribute, please check [CONTRIBUTING.md](./CONTRIBUTING.md).
 - **Payment Gateway Adapters:** Add modular connectors for Stripe, Cashfree, PayU, and Pine Labs following the `RazorpayClient` pattern.
 - **Accounting ERP Exports:** Direct export to Tally Prime XML, Zoho Books, or QuickBooks.
 - **Local LLM Support:** Add Ollama or vLLM backends for running the Q&A Agent entirely offline.
-- **Frontend Enhancements:** Add keyboard shortcuts (`A` to approve, `D` to deny), custom date filters, and dark mode toggles.
+- **Frontend Enhancements:** Custom date filters and dark mode toggles.
 
 ### Core Development Rules
 
