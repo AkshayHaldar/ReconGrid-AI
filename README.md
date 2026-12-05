@@ -379,7 +379,8 @@ All routes are under `/api/v1`:
 | `GET` | `/webhooks/health` | Gateway pulse: `live`, `idle` (nothing in 24h) or `warning` (latest delivery rejected) |
 | `GET` | `/reconciliation/{batch_id}/status` | Summary metrics (match rate, ₹ reconciled) |
 | `GET` | `/reconciliation/{batch_id}/scorecard` | Audit scorecard with separate Tier 0/1/1.5/2/3 breakdown |
-| `GET` | `/reconciliation/{batch_id}/records` | Paginated records filtered by status or diagnostic code |
+| `GET` | `/reconciliation/{batch_id}/waterfall` | Full-batch fee, GST, TDS and refund waterfall against net bank inflow |
+| `GET` | `/reconciliation/{batch_id}/records` | Paginated records filtered by status, diagnostic code or fee waterfall card (`waterfall_stage`) |
 | `POST` | `/reconciliation/records/{id}/approve` | Approve a suggested match |
 | `POST` | `/reconciliation/records/{id}/deny` | Move suggested match to unresolved exception |
 | `POST` | `/reconciliation/records/{id}/resolve-conflict` | Assign settlement and displace competing rows |
