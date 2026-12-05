@@ -222,17 +222,19 @@ async def test_qa_repository_and_retrieval(db_session: AsyncSession):
     })
 
     # Search by settlement ID
-    rec1 = await qa_repo.find_reconciliation_record("Why did setl_Kjs9283jkd922 have a fee deduction?")
+    rec1 = await qa_repo.find_reconciliation_record(
+        "Why did setl_Kjs9283jkd922 have a fee deduction?", "batch_qa_test"
+    )
     assert rec1 is not None
     assert rec1.id == log.id
 
     # Search by UTR / description token
-    rec2 = await qa_repo.find_reconciliation_record("What happened with CMS002938491805?")
+    rec2 = await qa_repo.find_reconciliation_record("What happened with CMS002938491805?", "batch_qa_test")
     assert rec2 is not None
     assert rec2.id == log.id
 
     # Search non-existent
-    assert await qa_repo.find_reconciliation_record("nonexistent_token_99999") is None
+    assert await qa_repo.find_reconciliation_record("nonexistent_token_99999", "batch_qa_test") is None
 
     # Log interaction
     qa_log = await qa_repo.log_interaction({

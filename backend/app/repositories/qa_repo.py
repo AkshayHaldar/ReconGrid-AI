@@ -16,8 +16,8 @@ class QaRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
-    async def find_reconciliation_record(self, term: str) -> ReconciliationLog | None:
-        """Deterministically retrieves the exact ReconciliationLog matching a UTR, Order, or Settlement ID."""
+    async def find_reconciliation_record(self, term: str, batch_id: str = "default") -> ReconciliationLog | None:
+        """Deterministically retrieves the batch's ReconciliationLog matching a UTR, Order, or Settlement ID."""
         clean_term = term.strip()
         if not clean_term:
             return None
@@ -49,6 +49,7 @@ class QaRepository:
                 )
                 .where(
                     RazorpaySettlement.settlement_id.ilike(f"%{st}%"),
+                    ReconciliationLog.batch_id == batch_id,
                     ReconciliationLog.superseded == False,
                 )
             )
@@ -71,6 +72,7 @@ class QaRepository:
                     | (BankTransaction.description.ilike(f"%{st}%"))
                     | (RazorpaySettlement.utr.ilike(f"%{st}%"))
                     | (ReconciliationLog.diagnostic_note.ilike(f"%{st}%")),
+                    ReconciliationLog.batch_id == batch_id,
                     ReconciliationLog.superseded == False,
                 )
             )
@@ -79,8 +81,8 @@ class QaRepository:
             if record2:
                 return record2
 
-    async def get_record_by_id(self, record_id: str) -> ReconciliationLog | None:
-        """Retrieves a ReconciliationLog directly by its primary key ID."""
+    async def get_record_by_id(self, record_id: str, batch_id: str = "default") -> ReconciliationLog | None:
+        """Retrieves a ReconciliationLog of the batch by its primary key ID."""
         if not record_id:
             return None
         stmt = (
@@ -89,7 +91,7 @@ class QaRepository:
                 selectinload(ReconciliationLog.bank_transaction),
                 selectinload(ReconciliationLog.rzp_settlement),
             )
-            .where(ReconciliationLog.id == record_id)
+            .where(ReconciliationLog.id == record_id, ReconciliationLog.batch_id == batch_id)
         )
         res = await self.session.execute(stmt)
         return res.scalars().first()

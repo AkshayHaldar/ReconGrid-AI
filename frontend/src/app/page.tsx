@@ -494,6 +494,7 @@ export default function DashboardPage() {
       {/* Slide-out Settlement Q&A Copilot Panel */}
       <SettlementQaPanel
         isOpen={isQaOpen}
+        batchId={activeBatchId}
         onClose={() => setIsQaOpen(false)}
         onSelectRecord={handleSelectRecordFromQa}
       />
