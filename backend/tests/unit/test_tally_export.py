@@ -349,3 +349,50 @@ def test_export_endpoint_accepts_custom_ledger_query_parameters(monkeypatch):
         "Razorpay Clearing <2026>",
     ]
     assert sum(amount for _, amount, _ in entries) == Decimal("0.00")
+
+
+def make_debit_log(*, bank=Decimal("49100.00"), diagnostic_type="REVERSAL", setl="setl_reversed"):
+    log = make_log(bank=bank, setl=setl)
+    log.bank_transaction.direction = "DEBIT"
+    log.diagnostic_type = diagnostic_type
+    return log
+
+
+@pytest.mark.parametrize(
+    ("amount", "diagnostic_type"),
+    [
+        (Decimal("49100.00"), "REVERSAL"),
+        # A partial clawback matches neither the net nor the gross payout.
+        (Decimal("1250.50"), "REVERSAL"),
+        # A debit equal to the net payout is stored as an exact UTR match.
+        (Decimal("49100.00"), "EXACT_MATCH"),
+    ],
+)
+def test_bank_debit_credits_the_bank_and_debits_clearing(amount, diagnostic_type):
+    export = build_tally_xml([make_debit_log(bank=amount, diagnostic_type=diagnostic_type)])
+    voucher = ET.fromstring(export.xml).find(".//VOUCHER")
+
+    assert amounts(voucher) == [(CLEARING_LEDGER, -amount, "Yes"), ("Bank Account", amount, "No")]
+    assert voucher.findtext("NARRATION") == "Razorpay reversal setl_reversed UTR ICIC009283"
+    assert export.voucher_count == 1 and export.skipped == []
+
+
+def test_reversal_uses_custom_ledgers_and_leaves_credit_vouchers_alone():
+    export = build_tally_xml(
+        [make_log(setl="setl_paid"), make_debit_log()], bank_ledger="HDFC Bank", clearing_ledger="Clearing"
+    )
+    paid, reversed_ = ET.fromstring(export.xml).findall(".//VOUCHER")
+
+    assert amounts(paid)[0] == ("HDFC Bank", Decimal("-49100.00"), "Yes")
+    assert amounts(paid)[-1] == ("Clearing", Decimal("50000.00"), "No")
+    assert paid.findtext("NARRATION").startswith("Razorpay settlement setl_paid")
+    assert amounts(reversed_) == [
+        ("Clearing", Decimal("-49100.00"), "Yes"),
+        ("HDFC Bank", Decimal("49100.00"), "No"),
+    ]
+
+
+def test_unmatched_reversal_is_not_exported():
+    log = make_debit_log()
+    log.match_status = "SUGGESTED"
+    assert build_tally_xml([log]).voucher_count == 0
