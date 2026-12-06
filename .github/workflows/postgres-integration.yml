@@ -82,6 +82,15 @@ jobs:
               raise SystemExit('Timed out waiting for PostgreSQL on 127.0.0.1:5433')
           "
 
+      # A separate empty database, so the tests below still start the way they did before.
+      - name: Check Alembic migrations against the models
+        env:
+          DATABASE_URL: postgresql+asyncpg://recongrid:recongrid@127.0.0.1:5433/recongrid_alembic
+        run: |
+          psql "postgresql://recongrid:recongrid@127.0.0.1:5433/recongrid" -v ON_ERROR_STOP=1 -c "CREATE DATABASE recongrid_alembic"
+          alembic upgrade head
+          alembic check
+
       - name: Run PostgreSQL integration tests
         run: |
           pytest --postgres tests/integration
