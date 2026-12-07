@@ -307,8 +307,9 @@ async def test_late_webhook_stores_settlement_but_does_not_rematch_locked_batch(
 async def test_refund_webhook_skips_locked_batch_and_still_rematches_open_one(db_session, client):
     settlement = RazorpaySettlement(id="setl-db", settlement_id="setl_shared", amount=Decimal("100.00"))
     db_session.add(settlement)
-    for batch_id, name in (("aug", "closed"), ("sep", "open")):
-        log = await add_log(db_session, batch_id, name, "MATCHED")
+    for batch_id, name, status in (("aug", "closed", "MATCHED"), ("sep", "open", "EXCEPTION")):
+        # Syncs keep MATCHED rows as they are, so the open period holds an exception the new data can resolve.
+        log = await add_log(db_session, batch_id, name, status)
         log.rzp_settlement_id = settlement.id
     db_session.add(ReconciliationBatch(batch_id="aug", is_locked=True, locked_by="CA Ramesh"))
     await db_session.commit()

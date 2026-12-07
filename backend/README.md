@@ -244,6 +244,10 @@ alembic downgrade -1
 
 The stored event status progresses from `QUEUED` to `PROCESSED`. A worker exception rolls back settlement/reconciliation writes, logs `webhook_reconciliation_failed` with the event ID, and records `FAILED`. A redelivery of that same signed event can atomically requeue a failed attempt. Completed or already queued duplicate deliveries are acknowledged without creating another task.
 
+#### What a sync or webhook decides again
+
+Gateway sync (`POST /razorpay/sync`) and webhook reconciliation are incremental. They work on rows with no log yet, `PENDING_SETTLEMENT_DATA` rows, and `EXCEPTION` rows nobody has acted on (a new log is written only when the decision changes). `MATCHED`, `SUGGESTED` and `CONFLICT` rows, and every row with a human action (approved, denied, resolved, dismissed or displaced by a conflict resolution), stay as they are. One exception: a `SUGGESTED` row with no human action becomes `CONFLICT` when a row decided in this run points at the same settlement.
+
 #### Outbox worker and crash recovery
 
 The `QUEUED` row is the outbox entry: it is committed before the provider gets HTTP 200, so it survives an API crash or restart. `python -m app.worker` (the `worker` service in `docker-compose.yml`) polls `processed_webhook_events` and hands each `QUEUED` event to the same `reconcile_webhook_event` the API uses. That call claims the event inside one transaction: it takes the batch lock, re-reads the row only if it is still `QUEUED` (`FOR UPDATE SKIP LOCKED` on PostgreSQL), upserts the settlement, reconciles and marks it `PROCESSED`. There is no separate in-progress status. A crash or kill mid reconcile rolls the whole attempt back, so the row is simply `QUEUED` again, and two callers racing for the same event (API task and worker, or two workers) end with one reconciliation and one no-op.

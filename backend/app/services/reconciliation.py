@@ -86,6 +86,10 @@ def _diff_seconds(dt1: datetime | date | None, dt2: datetime | date | None) -> f
     return abs(_to_utc_timestamp(dt1) - _to_utc_timestamp(dt2))
 
 
+# Settlement IDs in a "Batched Settlement Match" note: "... payouts: setl_a (₹ 600.00) + setl_b (₹ 400.00)."
+_BATCHED_PAYOUT_ID = re.compile(r"(\S+) \(+₹")
+
+
 class _SettlementEntry:
     __slots__ = ("amount", "desc_tokens", "gross", "norm_desc", "norm_utr", "s", "settlement_id", "ts", "utr")
 
@@ -117,8 +121,14 @@ class ReconciliationEngine:
         batch_id: str = "default",
         *,
         incremental: bool = False,
+        settlement_sync: bool = False,
     ) -> list[ReconciliationLog]:
         """Runs the deterministic multi-tier matching pipeline across the dataset.
+
+        ``incremental`` keeps earlier decisions and only works on pending and unlogged rows.
+        ``settlement_sync`` (gateway sync and webhooks, implies ``incremental``) also retries EXCEPTION rows
+        nobody has acted on, since new settlement or refund data can resolve them, and leaves MATCHED rows
+        as they are even when another row now points at the same settlement.
 
         Raises BatchLockedError (HTTP 423) if the batch was signed off: a closed period is never re-matched.
         """
@@ -165,10 +175,15 @@ class ReconciliationEngine:
 
             prior_claims: dict[str, list[ReconciliationLog]] = {}
             matched_settlement_ids: set[str] = set()
-            if incremental:
-                # Reuploads retain resolved decisions and retry only pending or unlogged rows.
+            open_exceptions: dict[str, tuple[str | None, str, Decimal]] = {}
+            if incremental or settlement_sync:
+                # Reuploads and syncs retain resolved decisions and retry only pending or unlogged rows.
+                if settlement_sync:
+                    open_exceptions = await self.recon_repo.get_open_exceptions(batch_id)
                 bank_transactions = [
-                    tx for tx in bank_transactions if prev_status_map.get(tx.id) in (None, "PENDING_SETTLEMENT_DATA")
+                    tx
+                    for tx in bank_transactions
+                    if prev_status_map.get(tx.id) in (None, "PENDING_SETTLEMENT_DATA") or tx.id in open_exceptions
                 ]
                 for claim in await self.recon_repo.get_active_claims(batch_id):
                     settlement = settlements_by_db_id.get(claim.rzp_settlement_id or "")
@@ -177,6 +192,11 @@ class ReconciliationEngine:
                     prior_claims.setdefault(settlement.settlement_id, []).append(claim)
                     if claim.match_status in ("MATCHED", "CONFLICT"):
                         matched_settlement_ids.add(settlement.settlement_id)
+                    if claim.match_status == "MATCHED" and claim.diagnostic_type == "BATCHED_SETTLEMENT":
+                        # The log links one payout only; the note names every payout the batch used.
+                        matched_settlement_ids.update(
+                            sid for sid in _BATCHED_PAYOUT_ID.findall(claim.diagnostic_note) if sid in settlements_by_id
+                        )
 
             recon_total_rows_processed.inc(len(bank_transactions))
             # Prioritize previously pending transactions so they match newly arrived settlements first.
@@ -496,7 +516,19 @@ class ReconciliationEngine:
                                 f"({format_inr(bank_amount)}, ref: {bank_utr or 'N/A'})."
                             )
 
-                if incremental and was_pending and status == "PENDING_SETTLEMENT_DATA":
+                if (incremental or settlement_sync) and was_pending and status == "PENDING_SETTLEMENT_DATA":
+                    continue
+
+                # A retried exception only gets a new log when the new data changes its decision.
+                previous = open_exceptions.get(bank_tx.id)
+                if previous and (
+                    (candidate is None and previous[0] is None)
+                    or (
+                        candidate is not None
+                        and status == "EXCEPTION"
+                        and (candidate.id, diagnostic_type, to_decimal(delta)) == previous
+                    )
+                ):
                     continue
 
                 if candidate:
@@ -542,6 +574,8 @@ class ReconciliationEngine:
             for settlement_id, note in conflict_notes.items():
                 for claim in prior_claims.get(settlement_id, ()):
                     if claim.match_status == "CONFLICT" or claim.human_action is not None:
+                        continue
+                    if settlement_sync and claim.match_status == "MATCHED":
                         continue
                     results.append(
                         {

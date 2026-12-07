@@ -99,9 +99,10 @@ async def test_sync_links_refund_from_provider_report_and_uses_it_in_diagnostics
     assert stored.settlement_id == "setl_refund_report"
     assert stored.amount == refund
     matches = (await db_session.scalars(select(ReconciliationLog))).all()
-    assert len(matches) == 2
-    assert sum(not match.superseded for match in matches) == 1
-    assert all(match.diagnostic_type == "REFUND_ADJUSTED" and match.batch_id == "refund_report" for match in matches)
+    # The refund webhook leaves the already matched row alone instead of writing it again.
+    assert len(matches) == 1
+    assert not matches[0].superseded
+    assert (matches[0].diagnostic_type, matches[0].batch_id) == ("REFUND_ADJUSTED", "refund_report")
 
 
 @pytest.mark.asyncio

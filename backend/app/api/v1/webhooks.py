@@ -205,7 +205,10 @@ async def reconcile_webhook_event(event_id: str) -> bool:
                 if not bank_txs:
                     continue
                 try:
-                    await engine.reconcile_batch(bank_txs, all_setls, batch_id=batch_id)
+                    # Incremental, so a delivery never redoes rows a person has already decided.
+                    await engine.reconcile_batch(
+                        bank_txs, all_setls, batch_id=batch_id, incremental=True, settlement_sync=True
+                    )
                 except BatchLockedError:
                     # The settlement or refund is stored, but a signed-off period is never re-matched.
                     logger.warning(
