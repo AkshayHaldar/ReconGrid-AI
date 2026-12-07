@@ -1,4 +1,4 @@
-"""Migration 0003 on a database that already holds rows written under the global row_hash index.
+"""Migration 0004 on a database that already holds rows written under the global row_hash index.
 
 Alembic runs in a subprocess, the way "alembic upgrade head" runs in docker-compose. With --postgres the
 PostgreSQL test database is emptied and rebuilt from the migrations; later tests recreate their tables.
@@ -119,7 +119,7 @@ async def test_upgrade_keeps_existing_rows_and_recognises_them_on_reupload(migra
     with pytest.raises(IntegrityError):
         await _execute(engine, INSERT_TX, id="other", batch="hdfc", hash=old_hash)
 
-    _upgrade(url, "0003")
+    _upgrade(url, "0004")
 
     assert await _execute(engine, text("SELECT id, batch_id, row_hash FROM bank_transactions")) == [
         ("old-tx", "default", old_hash)
@@ -136,21 +136,21 @@ async def test_upgrade_keeps_existing_rows_and_recognises_them_on_reupload(migra
 
 async def test_downgrade_refuses_while_batches_share_a_row_and_works_afterwards(migration_database):
     url, engine = migration_database
-    _upgrade(url, "0003")
+    _upgrade(url, "0004")
     await _execute(engine, INSERT_TX, id="a", batch="hdfc", hash="shared")
     await _execute(engine, INSERT_TX, id="b", batch="icici", hash="shared")
 
-    refused = _alembic(url, "downgrade", "0002")
+    refused = _alembic(url, "downgrade", "0003")
 
     assert refused.returncode != 0
     assert "1 row_hash value(s) exist in more than one batch" in refused.stderr
-    assert "0003" in _alembic(url, "current").stdout
+    assert "0004" in _alembic(url, "current").stdout
     assert await _bank_table_drift(engine) == []
 
     await _execute(engine, text("DELETE FROM bank_transactions WHERE id = 'b'"))
-    done = _alembic(url, "downgrade", "0002")
+    done = _alembic(url, "downgrade", "0003")
     assert done.returncode == 0, done.stderr
     with pytest.raises(IntegrityError):
         await _execute(engine, INSERT_TX, id="b", batch="icici", hash="shared")
-    _upgrade(url, "0003")
+    _upgrade(url, "0004")
     await _execute(engine, INSERT_TX, id="b", batch="icici", hash="shared")
