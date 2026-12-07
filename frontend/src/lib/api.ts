@@ -1,11 +1,13 @@
 import {
   ApiResponse,
+  AuditChainResult,
   BatchLockStatus,
   GatewayHealth,
   QaAskResponse,
   ReconciliationRecordItem,
   ReconciliationStatus,
   TaxSchedule,
+  WebhookAck,
   WebhookEventItem,
 } from "./types";
 
@@ -417,4 +419,27 @@ export async function fetchRecentWebhookEvents(signal?: AbortSignal): Promise<We
   if (!res.ok) throw new Error("Failed to fetch recent webhook events");
   const json: ApiResponse<WebhookEventItem[]> = await res.json();
   return json.data;
+}
+
+export async function retryWebhookEvent(eventId: string): Promise<WebhookAck> {
+  const res = await fetch(`${getApiBase()}/webhooks/${encodeURIComponent(eventId)}/retry`, { method: "POST" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error?.message || "Failed to retry the webhook");
+  }
+  const json: ApiResponse<WebhookAck> = await res.json();
+  return json.data;
+}
+
+export async function verifyAuditChain(batchId: string = "default"): Promise<AuditChainResult> {
+  const res = await fetch(`${getApiBase()}/reconciliation/${encodeURIComponent(batchId)}/verify-audit-chain`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to verify the audit chain");
+  const json: ApiResponse<AuditChainResult> = await res.json();
+  return json.data;
+}
+
+export function auditCertificateUrl(batchId: string = "default"): string {
+  return `${getApiBase()}/reconciliation/${encodeURIComponent(batchId)}/audit-certificate`;
 }

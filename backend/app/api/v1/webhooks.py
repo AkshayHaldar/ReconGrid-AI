@@ -125,6 +125,21 @@ async def _lock_batches(db: AsyncSession, batch_ids: Sequence[str]) -> None:
         await lock_batch(db, batch_id)
 
 
+async def requeue_failed_event(db: AsyncSession, event_id: str) -> bool:
+    """Move a FAILED event back to QUEUED and commit. Only one of several concurrent callers gets True."""
+    claimed = await db.scalar(
+        update(ProcessedWebhookEvent)
+        .where(
+            ProcessedWebhookEvent.razorpay_event_id == event_id,
+            ProcessedWebhookEvent.processing_status == "FAILED",
+        )
+        .values(processing_status="QUEUED")
+        .returning(ProcessedWebhookEvent.id)
+    )
+    await db.commit()
+    return claimed is not None
+
+
 async def reconcile_webhook_event(event_id: str) -> bool:
     """Claim a QUEUED event and reconcile it in one transaction. True when this call processed it.
 
@@ -271,15 +286,7 @@ async def handle_razorpay_webhook(
     stmt = select(ProcessedWebhookEvent).where(ProcessedWebhookEvent.razorpay_event_id == event_id)
     existing = (await db.execute(stmt)).scalar_one_or_none()
     if existing is not None and existing.processing_status == "FAILED":
-        # Only one concurrent retry may claim a failed event.
-        claimed = await db.scalar(
-            update(ProcessedWebhookEvent)
-            .where(ProcessedWebhookEvent.id == existing.id, ProcessedWebhookEvent.processing_status == "FAILED")
-            .values(processing_status="QUEUED")
-            .returning(ProcessedWebhookEvent.id)
-        )
-        await db.commit()
-        if claimed is not None:
+        if await requeue_failed_event(db, event_id):
             if settings.WEBHOOK_INLINE_RECONCILE:
                 background_tasks.add_task(reconcile_webhook_event, event_id)
             return ApiResponse.ok(
@@ -317,6 +324,31 @@ async def handle_razorpay_webhook(
             event_id=event_id,
             action_taken="RECONCILIATION_QUEUED" if should_queue else "EVENT_RECORDED",
         )
+    )
+
+
+@router.post("/{event_id:path}/retry", response_model=ApiResponse[WebhookAckResponse])
+async def retry_failed_webhook(
+    event_id: str,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    """Operator retry: queue a FAILED event again, using the payload stored when it was first accepted."""
+    if not await requeue_failed_event(db, event_id):
+        current = await db.scalar(
+            select(ProcessedWebhookEvent.processing_status).where(ProcessedWebhookEvent.razorpay_event_id == event_id)
+        )
+        if current is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Webhook event not found")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Only FAILED webhook events can be retried. This event is {current}.",
+        )
+    logger.info("webhook_retry_requested", event_id=event_id)
+    if settings.WEBHOOK_INLINE_RECONCILE:
+        background_tasks.add_task(reconcile_webhook_event, event_id)
+    return ApiResponse.ok(
+        WebhookAckResponse(status="queued", event_id=event_id, action_taken="RECONCILIATION_QUEUED")
     )
 
 
