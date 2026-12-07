@@ -12,7 +12,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,12 +28,22 @@ from app.schemas.reconciliation import (
     ActionRequest,
     BatchApproveRequest,
     BatchApproveResponse,
+    BatchLockStatus,
     ConflictResolveRequest,
     FeeWaterfallResponse,
+    LockBatchRequest,
     ReconciliationRecordItem,
     ReconciliationRecordListResponse,
     ReconciliationStatusResponse,
     ScorecardResponse,
+)
+from app.services.batch_lock import (
+    evaluate_preflight,
+    guard_batch_unlocked,
+    guard_record_unlocked,
+)
+from app.services.batch_lock import (
+    lock_batch as sign_off_batch,
 )
 from app.services.diagnostics import DiagnosticsService
 from app.services.export_service import XLSX_MEDIA_TYPE, build_reconciliation_workbook
@@ -102,7 +112,50 @@ async def get_batch_status(
     """Returns aggregated summary metrics for the dashboard summary cards."""
     repo = ReconciliationRepository(db)
     summary = await repo.get_summary_metrics(batch_id)
+    batch = await repo.get_batch(batch_id)
+    if batch is not None and batch.is_locked:
+        summary.update(is_locked=True, locked_at=batch.locked_at, locked_by=batch.locked_by, lock_note=batch.lock_note)
     return ApiResponse.ok(ReconciliationStatusResponse(**summary))
+
+
+def _lock_status(batch_id: str, batch) -> BatchLockStatus:
+    return BatchLockStatus(
+        batch_id=batch_id,
+        is_locked=True,
+        locked_at=batch.locked_at,
+        locked_by=batch.locked_by,
+        lock_note=batch.lock_note,
+        closing_totals=batch.closing_totals,
+    )
+
+
+@router.get("/{batch_id}/lock", response_model=ApiResponse[BatchLockStatus])
+async def get_batch_lock(
+    batch_id: str = Path(..., max_length=64),
+    db: AsyncSession = Depends(get_db),
+):
+    """Sign-off record for a locked batch, or the live pre-flight checklist for an open one."""
+    repo = ReconciliationRepository(db)
+    batch = await repo.get_batch(batch_id)
+    if batch is not None and batch.is_locked:
+        return ApiResponse.ok(_lock_status(batch_id, batch))
+    preflight = evaluate_preflight(await repo.get_summary_metrics(batch_id))
+    return ApiResponse.ok(BatchLockStatus(batch_id=batch_id, is_locked=False, preflight=preflight))
+
+
+@router.post("/{batch_id}/lock", response_model=ApiResponse[BatchLockStatus])
+async def lock_reconciliation_batch(
+    lock_req: LockBatchRequest,
+    batch_id: str = Path(..., max_length=64),
+    db: AsyncSession = Depends(get_db),
+):
+    """Close and sign off a period: runs the pre-flight checks, then makes the batch read-only.
+
+    422 PREFLIGHT_FAILED when conflicts, pending items or a non-zero trial balance remain,
+    409 BATCH_ALREADY_LOCKED when the period was already closed.
+    """
+    batch = await sign_off_batch(ReconciliationRepository(db), batch_id, lock_req.locked_by, lock_req.lock_note)
+    return ApiResponse.ok(_lock_status(batch_id, batch))
 
 
 @router.get("/{batch_id}/scorecard", response_model=ApiResponse[ScorecardResponse])
@@ -269,7 +322,11 @@ async def _append_decision(
     return ApiResponse.ok(_map_log_to_item(successor))
 
 
-@router.post("/records/{record_id}/approve", response_model=ApiResponse[ReconciliationRecordItem])
+@router.post(
+    "/records/{record_id}/approve",
+    response_model=ApiResponse[ReconciliationRecordItem],
+    dependencies=[Depends(guard_record_unlocked)],
+)
 async def approve_suggested_match(
     record_id: str,
     action_req: ActionRequest = ActionRequest(),
@@ -288,7 +345,11 @@ async def approve_suggested_match(
     )
 
 
-@router.post("/{batch_id}/batch-approve", response_model=ApiResponse[BatchApproveResponse])
+@router.post(
+    "/{batch_id}/batch-approve",
+    response_model=ApiResponse[BatchApproveResponse],
+    dependencies=[Depends(guard_batch_unlocked)],
+)
 async def batch_approve_suggested_matches(
     batch_id: str,
     request: BatchApproveRequest,
@@ -304,7 +365,11 @@ async def batch_approve_suggested_matches(
     return ApiResponse.ok(BatchApproveResponse(approved_count=count, batch_id=batch_id))
 
 
-@router.post("/records/{record_id}/deny", response_model=ApiResponse[ReconciliationRecordItem])
+@router.post(
+    "/records/{record_id}/deny",
+    response_model=ApiResponse[ReconciliationRecordItem],
+    dependencies=[Depends(guard_record_unlocked)],
+)
 async def deny_suggested_match(
     record_id: str,
     action_req: ActionRequest = ActionRequest(),
@@ -321,7 +386,11 @@ async def deny_suggested_match(
     )
 
 
-@router.post("/records/{record_id}/revert", response_model=ApiResponse[ReconciliationRecordItem])
+@router.post(
+    "/records/{record_id}/revert",
+    response_model=ApiResponse[ReconciliationRecordItem],
+    dependencies=[Depends(guard_record_unlocked)],
+)
 async def revert_human_action(
     record_id: str,
     action_req: ActionRequest = ActionRequest(),
@@ -352,7 +421,11 @@ async def revert_human_action(
     )
 
 
-@router.post("/records/{record_id}/resolve-conflict", response_model=ApiResponse[ReconciliationRecordItem])
+@router.post(
+    "/records/{record_id}/resolve-conflict",
+    response_model=ApiResponse[ReconciliationRecordItem],
+    dependencies=[Depends(guard_record_unlocked)],
+)
 async def resolve_conflict(
     record_id: str,
     resolve_req: ConflictResolveRequest,
@@ -649,8 +722,13 @@ async def export_tally_xml(
 
 async def _logs_and_refund_totals(db: AsyncSession, batch_id: str) -> tuple[list, dict[str, Decimal]]:
     """Every active log of the batch and the processed refunds of the settlements they reference."""
-    logs = await _all_active_logs(ReconciliationRepository(db), batch_id)
+    repo = ReconciliationRepository(db)
+    logs = await _all_active_logs(repo, batch_id)
     settlement_ids = {log.rzp_settlement.settlement_id for log in logs if log.rzp_settlement is not None}
+    locked = await repo.get_locked_batch(batch_id)
+    if locked is not None:
+        # A refund that arrives after sign-off must not change the signed-off figures.
+        return logs, {key: Decimal(value) for key, value in (locked.refund_snapshot or {}).items()}
     return logs, await SettlementRepository(db).get_processed_refund_totals(settlement_ids)
 
 
