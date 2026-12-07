@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ReconciliationStatusResponse(BaseModel):
@@ -282,3 +282,48 @@ class ScorecardResponse(BaseModel):
         if isinstance(v, float):
             raise ValueError("Float values are strictly forbidden for numeric fields; use Decimal, str, or int.")
         return v
+
+
+class WaterfallStageCounts(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    gross_volume: int
+    mdr_fees: int
+    gst_on_fees: int
+    tds_194o: int
+    refund_deductions: int
+    net_bank_inflow: int
+
+
+class WaterfallStageShares(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    mdr_fees: Decimal = Field(..., decimal_places=2)
+    gst_on_fees: Decimal = Field(..., decimal_places=2)
+    tds_194o: Decimal = Field(..., decimal_places=2)
+    refund_deductions: Decimal = Field(..., decimal_places=2)
+    net_bank_inflow: Decimal = Field(..., decimal_places=2)
+
+
+class FeeWaterfallResponse(BaseModel):
+    """Full-batch fee and tax waterfall. Amounts are sent as decimal strings."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    batch_id: str
+    total_records: int
+    settlement_count: int
+    gross_volume: Decimal = Field(..., decimal_places=2)
+    mdr_fees: Decimal = Field(..., decimal_places=2)
+    gst_on_fees: Decimal = Field(..., decimal_places=2)
+    tds_194o: Decimal = Field(..., decimal_places=2)
+    refund_deductions: Decimal = Field(..., decimal_places=2)
+    expected_net_inflow: Decimal = Field(..., decimal_places=2)
+    net_bank_inflow: Decimal = Field(..., decimal_places=2)
+    variance: Decimal = Field(..., decimal_places=2)
+    is_in_balance: bool
+    unresolved_records: int
+    unlinked_records: int
+    unlinked_bank_inflow: Decimal = Field(..., decimal_places=2)
+    stage_counts: WaterfallStageCounts
+    share_of_gross: WaterfallStageShares
