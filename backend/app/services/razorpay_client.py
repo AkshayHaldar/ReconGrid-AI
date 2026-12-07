@@ -18,7 +18,7 @@ from tenacity import (
 )
 
 from app.core.config import settings
-from app.core.locks import lock_batch
+from app.core.locks import lock_batch, lock_ledger_freeze
 from app.core.logging import logger
 from app.core.security import resolve_secret
 from app.models.razorpay_settlement import RazorpaySettlement
@@ -26,6 +26,7 @@ from app.repositories.bank_repo import BankRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.razorpay import RazorpayRefundPayload, RazorpaySyncResponse
+from app.services.batch_lock import BatchLockedError
 from app.services.reconciliation import ReconciliationEngine
 from app.utils.money import paise_to_rupees
 
@@ -265,16 +266,44 @@ class RazorpayClient:
         if not settings.RAZORPAY_KEY_ID or settings.RAZORPAY_KEY_ID.startswith("rzp_test_sample"):
             return 0
         refunds = await self.fetch_refunds(count_limit)
+
+        # Every provider call happens before the first write: writing takes the ledger freeze lock until
+        # commit, and a sign-off must not wait behind HTTP retries.
+        links: dict[str, str] = {}
+        oldest_unlinked = await self._oldest_unlinked_after_sync(refunds)
+        if oldest_unlinked is not None:
+            all_settlements = settlements if settlements is not None else await self.settlement_repo.get_all()
+            try:
+                links = await self._fetch_refund_links(all_settlements, _razorpay_month(oldest_unlinked))
+            except Exception:
+                await self._store_refunds(refunds)  # keep what was fetched even if the report call fails
+                raise
+
+        await self._store_refunds(refunds)
+        for refund_id, settlement_id in links.items():
+            await self.settlement_repo.link_refund(refund_id, settlement_id)
+        return len(refunds)
+
+    async def _store_refunds(self, refunds: list[dict[str, Any]]) -> None:
         for refund in refunds:
             await self.settlement_repo.upsert_refund(refund)
 
-        oldest_unlinked = await self.settlement_repo.oldest_unlinked_processed_refund()
-        if oldest_unlinked is not None:
-            all_settlements = settlements if settlements is not None else await self.settlement_repo.get_all()
-            await self._link_reported_refunds(all_settlements, _razorpay_month(oldest_unlinked))
-        return len(refunds)
+    async def _oldest_unlinked_after_sync(self, refunds: list[dict[str, Any]]) -> datetime | None:
+        """Oldest processed refund that will still have no payout once the fetched ones are stored."""
+        linked = await self.settlement_repo.get_linked_refund_ids([refund["refund_id"] for refund in refunds])
+        candidates = [
+            refund["processed_at"]
+            for refund in refunds
+            if refund["status"] == "processed" and refund["refund_id"] not in linked
+        ]
+        stored = await self.settlement_repo.oldest_unlinked_processed_refund()
+        if stored is not None:
+            # SQLite returns stored UTC times without an offset.
+            candidates.append(stored if stored.tzinfo is not None else stored.replace(tzinfo=UTC))
+        return min(candidates, default=None)
 
-    async def _link_reported_refunds(self, settlements: Sequence[RazorpaySettlement], start_month: date) -> None:
+    async def _fetch_refund_links(self, settlements: Sequence[RazorpaySettlement], start_month: date) -> dict[str, str]:
+        """Refund id to payout id, as attested by the settlement report. Reads from Razorpay only."""
         # Only the settlement report attests which payout absorbed a refund.
         known_payouts = {
             item.settlement_id: _razorpay_month(item.settlement_created_at)
@@ -283,7 +312,7 @@ class RazorpayClient:
         }
         months = {month for month in known_payouts.values() if month >= start_month}
         if not months:
-            return
+            return {}
         links: dict[str, set[str]] = {}
         async with httpx.AsyncClient() as client:
             for month in sorted(months):
@@ -305,11 +334,13 @@ class RazorpayClient:
                         break
                     offset += len(page)
 
-        for refund_id, settlement_ids in links.items():
-            if len(settlement_ids) == 1:
-                settlement_id = next(iter(settlement_ids))
-                if settlement_id in known_payouts:
-                    await self.settlement_repo.link_refund(refund_id, settlement_id)
+        return {
+            refund_id: settlement_id
+            for refund_id, settlement_ids in links.items()
+            if len(settlement_ids) == 1
+            for settlement_id in settlement_ids
+            if settlement_id in known_payouts
+        }
 
     async def sync_settlements(
         self,
@@ -363,6 +394,8 @@ class RazorpayClient:
                     skip += len(items)
 
         # The settlement fetch is done; serialize the upserts with other writers of the batch.
+        # Freeze lock before batch lock, the same order as sign-off, so the two cannot deadlock.
+        await lock_ledger_freeze(self.session)
         await lock_batch(self.session, batch_id)
 
         # Save to database
@@ -370,7 +403,7 @@ class RazorpayClient:
             setl, created = await self.settlement_repo.upsert_settlement(s_data)
             if created:
                 newly_inserted += 1
-            else:
+            elif created is not None:
                 updated_count += 1
 
         # sync_refunds calls Razorpay with retries, so commit first and do not hold the lock while it waits.
@@ -390,12 +423,16 @@ class RazorpayClient:
         bank_txs = await self.bank_repo.get_all_by_batch(batch_id)
         reconciliation_triggered = False
         if bank_txs and all_settlements:
-            await self.engine.reconcile_batch(
-                bank_transactions=bank_txs,
-                settlements=all_settlements,
-                batch_id=batch_id,
-            )
-            reconciliation_triggered = True
+            try:
+                await self.engine.reconcile_batch(
+                    bank_transactions=bank_txs,
+                    settlements=all_settlements,
+                    batch_id=batch_id,
+                )
+                reconciliation_triggered = True
+            except BatchLockedError:
+                # Settlements are stored, but a signed-off period is never re-matched.
+                logger.warning("razorpay_sync_reconciliation_skipped_batch_locked", batch_id=batch_id)
 
         return RazorpaySyncResponse(
             fetched_count=total_fetched,
