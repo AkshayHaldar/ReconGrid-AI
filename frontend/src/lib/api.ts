@@ -389,13 +389,15 @@ export async function resetDemoData(batchId: string = "default"): Promise<any> {
 export async function askQaAgent(
   query: string,
   contextRecordId?: string | null,
-  history?: Array<{ role: string; content: string }>
+  history?: Array<{ role: string; content: string }>,
+  batchId: string = "default"
 ): Promise<QaAskResponse> {
   const res = await fetch(`${getApiBase()}/qa/ask`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       query,
+      batch_id: batchId,
       context_record_id: contextRecordId,
       history: history || [],
     }),

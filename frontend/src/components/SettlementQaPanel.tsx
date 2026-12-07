@@ -16,9 +16,11 @@ import {
 } from "lucide-react";
 import { QaAskResponse } from "@/lib/types";
 import { askQaAgent } from "@/lib/api";
+import { qaContext } from "@/lib/qaContext";
 
 interface SettlementQaPanelProps {
   isOpen: boolean;
+  batchId: string;
   onClose: () => void;
   onSelectRecord: (recordId: string) => void;
 }
@@ -28,6 +30,8 @@ interface MessageItem {
   sender: "user" | "agent";
   text: string;
   sourceRecordId?: string | null;
+  /** Batch that was active when the message was sent. Unset on the welcome text. */
+  batchId?: string;
   guardrailPassed?: boolean;
   timestamp: string;
 }
@@ -36,7 +40,6 @@ interface ChatTab {
   id: string;
   title: string;
   messages: MessageItem[];
-  activeRecordId: string | null;
 }
 
 const createInitialTab = (tabNum: number): ChatTab => ({
@@ -50,7 +53,6 @@ const createInitialTab = (tabNum: number): ChatTab => ({
       timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     },
   ],
-  activeRecordId: null,
 });
 
 const PROMPT_CATEGORIES = [
@@ -114,6 +116,7 @@ const PROMPT_CATEGORIES = [
 
 export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
   isOpen,
+  batchId,
   onClose,
   onSelectRecord,
 }) => {
@@ -176,7 +179,6 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
                   timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
                 },
               ],
-              activeRecordId: null,
             }
           : t
       )
@@ -191,6 +193,7 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
       id: `user-${Date.now()}`,
       sender: "user",
       text: q,
+      batchId,
       timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
 
@@ -202,10 +205,8 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
       newTitle = tokenMatch ? tokenMatch[0] : q.length > 16 ? q.slice(0, 14) + "..." : q;
     }
 
-    const historyPayload = activeTab.messages.map((m) => ({
-      role: m.sender === "user" ? "user" : "assistant",
-      content: m.text,
-    }));
+    // Memory from another bank batch is left out of the request.
+    const { history, contextRecordId } = qaContext(activeTab.messages, batchId);
 
     setTabs((prev) =>
       prev.map((t) =>
@@ -225,8 +226,9 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
     try {
       const response: QaAskResponse = await askQaAgent(
         q,
-        activeTab.activeRecordId,
-        historyPayload
+        contextRecordId,
+        history,
+        batchId
       );
 
       const agentMsg: MessageItem = {
@@ -234,6 +236,7 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
         sender: "agent",
         text: response.answer,
         sourceRecordId: response.source_record_id || null,
+        batchId,
         guardrailPassed: !response.guardrail_rejected,
         timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
       };
@@ -241,11 +244,7 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
       setTabs((prev) =>
         prev.map((t) =>
           t.id === activeTabId
-            ? {
-                ...t,
-                messages: [...t.messages, agentMsg],
-                activeRecordId: response.source_record_id || t.activeRecordId,
-              }
+            ? { ...t, messages: [...t.messages, agentMsg] }
             : t
         )
       );
@@ -261,6 +260,7 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
                     id: `agent-err-${Date.now()}`,
                     sender: "agent",
                     text: "Unable to consult settlement records right now. Please ensure the backend is active.",
+                    batchId,
                     timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
                   },
                 ],
@@ -298,7 +298,7 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
                 </span>
               </h3>
               <p className="text-[10px] text-neutral-400 font-mono">
-                Verifiable Settlement Explanations
+                Verifiable Settlement Explanations · batch {batchId}
               </p>
             </div>
           </div>
@@ -413,13 +413,17 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
                 {/* Source Record Jump Link */}
                 {m.sourceRecordId && (
                   <div className="mt-2.5 pt-2 border-t border-[#1e222d] flex items-center justify-between text-[11px] font-mono">
-                    <button
-                      onClick={() => onSelectRecord(m.sourceRecordId!)}
-                      className="inline-flex items-center gap-1.5 text-neutral-300 hover:text-white font-medium transition group cursor-pointer"
-                    >
-                      <span>Highlight in Ledger</span>
-                      <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-1" />
-                    </button>
+                    {m.batchId === batchId ? (
+                      <button
+                        onClick={() => onSelectRecord(m.sourceRecordId!)}
+                        className="inline-flex items-center gap-1.5 text-neutral-300 hover:text-white font-medium transition group cursor-pointer"
+                      >
+                        <span>Highlight in Ledger</span>
+                        <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-1" />
+                      </button>
+                    ) : (
+                      <span className="text-neutral-500">Record is in batch {m.batchId}</span>
+                    )}
                     <span className="flex items-center gap-1 text-emerald-400 text-[10px]">
                       <ShieldCheck className="w-3.5 h-3.5" />
                       Audited Grounding

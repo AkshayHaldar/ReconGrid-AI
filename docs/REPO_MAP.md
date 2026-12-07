@@ -109,7 +109,7 @@ All frontend API calls are routed to `http://localhost:8000/api/v1` via `fronten
 | `GET` | `/bank/password-hints` | Bank password formula cheat sheet | None | `BankPasswordHint[]` |
 | `POST` | `/razorpay/sync` | Trigger REST sync & auto-matching | `count?: number` | `RazorpaySyncResponse` |
 | `POST` | `/demo/seed` | Seed 60 golden test records | `count?: number` | `SeedDemoResponse` |
-| `POST` | `/qa/ask` | Ask Q&A agent with numeric guardrail | `{ query: string, context_record_id?: string, history?: [...] }` | `QaAskResponse` |
+| `POST` | `/qa/ask` | Ask Q&A agent with numeric guardrail | `{ query: string, batch_id?: string, context_record_id?: string, history?: [...] }` | `QaAskResponse` |
 | `GET` | `/qa/history` | Audit log of past Q&A queries | `limit?: number` | `QaHistoryItem[]` |
 | `GET` | `/reconciliation/export/csv` | Download complete CA audit CSV | `batch_id?: string` | Direct CSV File Download |
 | `GET` | `/reconciliation/export/text` | Download summary text scorecard | `batch_id?: string` | Plaintext Report |

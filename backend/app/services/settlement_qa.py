@@ -741,8 +741,12 @@ class SettlementQaAgent:
         query: str,
         context_record_id: str | None = None,
         history: list | None = None,
+        batch_id: str = "default",
     ) -> QaAskResponse:
-        """Processes natural language CA query with multi-turn memory, deterministic retrieval, and guardrailed narration."""
+        """Processes natural language CA query with multi-turn memory, deterministic retrieval, and guardrailed narration.
+
+        Every metric and record lookup is limited to ``batch_id``, including the context record and history.
+        """
         clean_query = query.strip()
         now = datetime.now(UTC)
 
@@ -754,12 +758,12 @@ class SettlementQaAgent:
                 from app.repositories.reconciliation_repo import ReconciliationRepository
 
                 recon_repo = ReconciliationRepository(session)
-                summary_metrics = await recon_repo.get_summary_metrics("default")
+                summary_metrics = await recon_repo.get_summary_metrics(batch_id)
             except Exception as ex:
                 logger.warning("qa_fetch_summary_failed", error=str(ex))
 
         # 1. Deterministic Retrieval Step for Specific Record Lookups in Current Query
-        source_log = await self.qa_repo.find_reconciliation_record(clean_query)
+        source_log = await self.qa_repo.find_reconciliation_record(clean_query, batch_id)
 
         # 1b. Tool registry: deterministic answers built only from repository values
         parsed = parse_query(clean_query)
@@ -818,14 +822,14 @@ class SettlementQaAgent:
 
         # 3. Context / Memory Fallback: If not an overview question, see if user is asking a follow-up about the active record or history
         if not source_log and context_record_id:
-            source_log = await self.qa_repo.get_record_by_id(context_record_id)
+            source_log = await self.qa_repo.get_record_by_id(context_record_id, batch_id)
 
         if not source_log and history:
             # Search candidate tokens from prior messages (most recent first)
             for prev_msg in reversed(history):
                 content = prev_msg.content if hasattr(prev_msg, "content") else prev_msg.get("content", "")
                 if content:
-                    prev_log = await self.qa_repo.find_reconciliation_record(content)
+                    prev_log = await self.qa_repo.find_reconciliation_record(content, batch_id)
                     if prev_log:
                         source_log = prev_log
                         break
