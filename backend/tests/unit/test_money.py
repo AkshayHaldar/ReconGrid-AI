@@ -78,7 +78,16 @@ def test_debit_amounts_keep_their_direction(raw):
 
 @pytest.mark.parametrize(
     "raw",
-    ["1,200.00", "₹ 1,200.00", "INR 1,200.00", "Rs. 1,200.00", "RS. 1200", "1,200.00 Cr", "1,200.00 Cr.", "Cr. 1,200.00"],
+    [
+        "1,200.00",
+        "₹ 1,200.00",
+        "INR 1,200.00",
+        "Rs. 1,200.00",
+        "RS. 1200",
+        "1,200.00 Cr",
+        "1,200.00 Cr.",
+        "Cr. 1,200.00",
+    ],
 )
 def test_credit_amounts_stay_credit(raw):
     assert parse_amount_and_direction(raw) == (Decimal("1200.00"), "CREDIT")

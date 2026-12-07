@@ -86,7 +86,8 @@ class SettlementRepository:
     async def oldest_unlinked_processed_refund(self) -> datetime | None:
         return await self.session.scalar(
             select(func.min(RazorpayRefund.processed_at)).where(
-                RazorpayRefund.settlement_id.is_(None), RazorpayRefund.status == "processed",
+                RazorpayRefund.settlement_id.is_(None),
+                RazorpayRefund.status == "processed",
             )
         )
 
@@ -96,7 +97,7 @@ class SettlementRepository:
         for start in range(0, len(ids), 500):
             rows = await self.session.execute(
                 select(RazorpayRefund.settlement_id, func.sum(RazorpayRefund.amount))
-                .where(RazorpayRefund.settlement_id.in_(ids[start:start + 500]), RazorpayRefund.status == "processed")
+                .where(RazorpayRefund.settlement_id.in_(ids[start : start + 500]), RazorpayRefund.status == "processed")
                 .group_by(RazorpayRefund.settlement_id)
             )
             totals.update((settlement_id, total) for settlement_id, total in rows if settlement_id is not None)
@@ -120,7 +121,7 @@ class SettlementRepository:
             linked.update(
                 await self.session.scalars(
                     select(RazorpayRefund.refund_id).where(
-                        RazorpayRefund.refund_id.in_(refund_ids[start:start + 500]),
+                        RazorpayRefund.refund_id.in_(refund_ids[start : start + 500]),
                         RazorpayRefund.settlement_id.is_not(None),
                     )
                 )

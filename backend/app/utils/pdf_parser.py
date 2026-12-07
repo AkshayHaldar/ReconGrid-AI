@@ -289,11 +289,13 @@ class BankPdfParser:
                         amount_text, col_name=str(table[header_idx][amount_idx]), row_idx=header_idx + row_offset + 2
                     )
                 except UnscaledPaiseAmountError as exc:
-                    results.append({
-                        "row_index": len(results) + 1,
-                        "validation_error": f"Page {page_idx}, {exc}",
-                        "raw_csv_row": raw_csv_row,
-                    })
+                    results.append(
+                        {
+                            "row_index": len(results) + 1,
+                            "validation_error": f"Page {page_idx}, {exc}",
+                            "raw_csv_row": raw_csv_row,
+                        }
+                    )
                     continue
 
                 row_hash = compute_row_hash(parsed_date, amount, direction, utr, description)
@@ -317,7 +319,9 @@ class BankPdfParser:
     def _map_table_headers(cls, headers: list[str]) -> dict[str, int]:
         """Reuse CSV dialects and retain PDF fallback for unmatched column headers."""
         normalized = [" ".join(header.split()) for header in headers]
-        mapping = {field: normalized.index(header) for field, header in BankCsvParser.detect_headers(normalized).items()}
+        mapping = {
+            field: normalized.index(header) for field, header in BankCsvParser.detect_headers(normalized).items()
+        }
         for idx, text in enumerate(normalized):
             if not text or idx in mapping.values() or cls.BALANCE_HEADER.search(text):
                 continue
