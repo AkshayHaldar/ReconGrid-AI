@@ -38,7 +38,11 @@ def _is_llm_configured() -> bool:
     provider = _normalized_llm_provider()
     if provider in _LOCAL_LLM_PROVIDERS:
         return bool((settings.LLM_BASE_URL or "").strip() or _DEFAULT_LOCAL_LLM_BASE_URLS.get(provider))
-    return bool(resolve_secret(settings.LLM_API_KEY or "").strip())
+    try:
+        return bool(resolve_secret(settings.LLM_API_KEY or "").strip())
+    except ValueError as exc:
+        logger.warning("qa_llm_api_key_decrypt_failed", error=str(exc))
+        return False
 
 
 def _resolve_openai_compat_base_url() -> str:
@@ -995,7 +999,13 @@ class SettlementQaAgent:
     ) -> str:
         """Send chat completion request to OpenAI-compatible (cloud or Ollama/vLLM) or Anthropic endpoint."""
         provider = _normalized_llm_provider()
-        llm_api_key = resolve_secret(settings.LLM_API_KEY or "")
+        try:
+            llm_api_key = resolve_secret(settings.LLM_API_KEY or "")
+        except ValueError as exc:
+            if provider not in _LOCAL_LLM_PROVIDERS:
+                raise
+            logger.warning("qa_local_llm_api_key_decrypt_failed", provider=provider, error=str(exc))
+            llm_api_key = ""
         async with httpx.AsyncClient(timeout=15.0) as client:
             if provider in _OPENAI_COMPAT_PROVIDERS or (provider != "anthropic" and settings.LLM_BASE_URL):
                 url = f"{_resolve_openai_compat_base_url()}/chat/completions"

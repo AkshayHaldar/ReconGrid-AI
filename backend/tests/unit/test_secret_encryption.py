@@ -326,3 +326,151 @@ async def test_encrypted_metrics_bearer_token_decrypted_in_guard(master_key, mon
         # Decrypted plaintext token is accepted
         resp_plain = await client.get("/metrics", headers={"Authorization": "Bearer metrics-plain-token"})
         assert resp_plain.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_stale_or_tampered_llm_key_falls_back_to_deterministic_qa(master_key, monkeypatch):
+    from datetime import UTC, datetime
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+
+    from app.models.bank_transaction import BankTransaction
+    from app.models.razorpay_settlement import RazorpaySettlement
+    from app.models.reconciliation_log import ReconciliationLog
+    from app.services import settlement_qa
+
+    stale_token = security.encrypt_secret("sk-old-key")
+    # Rotate master key so stale_token can no longer be decrypted
+    monkeypatch.setattr(settings, "ENCRYPTION_MASTER_KEY", base64.urlsafe_b64encode(os.urandom(32)).decode())
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "openai")
+    monkeypatch.setattr(settings, "LLM_API_KEY", stale_token)
+
+    assert settlement_qa._is_llm_configured() is False
+
+    now = datetime.now(UTC)
+    bank = BankTransaction(
+        id="b_stale",
+        row_hash="h_stale",
+        date=now,
+        amount=Decimal("50000.00"),
+        direction="CREDIT",
+        utr="CMS999999",
+        description="CMS/999999/PAYOUT",
+    )
+    rzp = RazorpaySettlement(
+        id="r_stale",
+        settlement_id="setl_stale_test",
+        amount=Decimal("50000.00"),
+        gross_amount=Decimal("50000.00"),
+        fees=Decimal("0.00"),
+        tax=Decimal("0.00"),
+        utr="CMS999999",
+        settlement_created_at=now,
+    )
+    log = ReconciliationLog(
+        id="l_stale",
+        bank_tx_id="b_stale",
+        rzp_settlement_id="r_stale",
+        match_status="MATCHED",
+        match_tier="TIER_1",
+        delta_amount=Decimal("0.00"),
+        diagnostic_type="EXACT_MATCH",
+        diagnostic_note="Exact match",
+        bank_transaction=bank,
+        rzp_settlement=rzp,
+        matched_at=now,
+    )
+
+    repo = AsyncMock()
+    repo.find_reconciliation_record.return_value = log
+    repo.log_interaction = AsyncMock()
+    agent = settlement_qa.SettlementQaAgent(repo)
+
+    res = await agent.answer_query("Explain setl_stale_test")
+    assert "setl_stale_test" in res.answer
+    assert "exact match" in res.answer.lower()
+
+    # No-record general query also degrades cleanly instead of raising
+    repo.find_reconciliation_record.return_value = None
+    res_general = await agent.answer_query("Tell me something unknown")
+    assert "No record found" in res_general.answer
+
+
+@pytest.mark.asyncio
+async def test_local_llm_ignores_stale_api_key(master_key, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.services import settlement_qa
+
+    stale_token = security.encrypt_secret("sk-old-cloud-key")
+    monkeypatch.setattr(settings, "ENCRYPTION_MASTER_KEY", base64.urlsafe_b64encode(os.urandom(32)).decode())
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setattr(settings, "LLM_API_KEY", stale_token)
+
+    assert settlement_qa._is_llm_configured() is True
+
+    agent = settlement_qa.SettlementQaAgent(AsyncMock())
+    ollama_resp = MagicMock(status_code=200)
+    ollama_resp.json.return_value = {"choices": [{"message": {"content": "ok-ollama"}}]}
+    post_mock = AsyncMock(return_value=ollama_resp)
+
+    with patch("httpx.AsyncClient.post", post_mock):
+        out = await agent._post_llm_chat(
+            system_prompt="sys",
+            messages=[{"role": "user", "content": "hi"}],
+            anthropic_max_tokens=100,
+        )
+    assert out == "ok-ollama"
+    assert "Authorization" not in post_mock.call_args.kwargs["headers"]
+
+
+def test_stale_ocr_key_does_not_block_valid_gemini_key_in_parse_pdf(master_key, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from app.utils.pdf_parser import BankPdfParser
+
+    stale_ocr = security.encrypt_secret("old-ocr-key")
+    # Rotate master key, then encrypt a fresh Gemini key under the new master key
+    new_key = base64.urlsafe_b64encode(os.urandom(32)).decode()
+    monkeypatch.setattr(settings, "ENCRYPTION_MASTER_KEY", new_key)
+    valid_gemini = security.encrypt_secret("gem-valid-key")
+
+    empty_page = MagicMock()
+    empty_page.extract_tables.return_value = []
+    empty_page.extract_text.return_value = ""
+    fake_pdf = SimpleNamespace(pages=[empty_page])
+    fake_ctx = MagicMock()
+    fake_ctx.__enter__.return_value = fake_pdf
+    fake_ctx.__exit__.return_value = False
+
+    monkeypatch.setattr(settings, "OCR_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "OCR_API_KEY", stale_ocr)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", valid_gemini)
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+
+    assert BankPdfParser._resolve_ocr_provider_and_key() == ("gemini", "gem-valid-key")
+
+    with (
+        patch.object(BankPdfParser, "decrypt_pdf_bytes", return_value=b"%PDF-fake"),
+        patch("pdfplumber.open", return_value=fake_ctx),
+        patch.object(BankPdfParser, "_extract_via_ocr", return_value=[{"row_index": 1}]) as ocr_mock,
+    ):
+        assert BankPdfParser.parse_pdf(b"%PDF-fake") == [{"row_index": 1}]
+        ocr_mock.assert_called_once()
+
+    # If the primary Gemini key is stale, fallback to a valid OCR_API_KEY still succeeds
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", stale_ocr)
+    monkeypatch.setattr(settings, "OCR_API_KEY", security.encrypt_secret("ocr-fallback-key"))
+    assert BankPdfParser._resolve_ocr_provider_and_key() == ("gemini", "ocr-fallback-key")
+
+    # If all OCR keys are stale, parse_pdf skips OCR instead of crashing
+    monkeypatch.setattr(settings, "OCR_API_KEY", stale_ocr)
+    with (
+        patch.object(BankPdfParser, "decrypt_pdf_bytes", return_value=b"%PDF-fake"),
+        patch("pdfplumber.open", return_value=fake_ctx),
+        patch.object(BankPdfParser, "_extract_via_ocr", return_value=[{"row_index": 1}]) as ocr_mock,
+    ):
+        assert BankPdfParser.parse_pdf(b"%PDF-fake") == []
+        ocr_mock.assert_not_called()
