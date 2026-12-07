@@ -13,6 +13,7 @@ import { ExceptionDrawer } from "@/components/ExceptionDrawer";
 import { SettlementQaPanel } from "@/components/SettlementQaPanel";
 import { AuditChainCheck } from "@/components/AuditChainCheck";
 import { TallyExportModal } from "@/components/TallyExportModal";
+import { SignOffModal } from "@/components/SignOffModal";
 import { CheckCircle2, RotateCcw, X, AlertTriangle } from "lucide-react";
 import {
   ReconciliationRecordItem,
@@ -56,6 +57,7 @@ export default function DashboardPage() {
   const [searchQuery, setSearchQueryState] = useState("");
   const [selectedBank, setSelectedBankState] = useState("ALL");
   const activeBatchId = BANK_BATCH_MAP[selectedBank] ?? "default";
+  const ledgerView = useRef(0);
   const [batchApproveLoading, setBatchApproveLoading] = useState(false);
   const [toast, setToast] = useState<ToastAction | null>(null);
 
@@ -65,12 +67,15 @@ export default function DashboardPage() {
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isQaOpen, setIsQaOpen] = useState(false);
   const [isTallyConfirmOpen, setIsTallyConfirmOpen] = useState(false);
+  const [isSignOffOpen, setIsSignOffOpen] = useState(false);
   const [conflictTarget, setConflictTarget] = useState<ReconciliationRecordItem | null>(null);
   const [exceptionTarget, setExceptionTarget] = useState<ReconciliationRecordItem | null>(null);
 
-  // Active highlighted record from Q&A citation jump
-  const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [scrollRequest, setScrollRequest] = useState<{ id: string; nonce: number } | null>(null);
+  const scrollNonce = useRef(0);
+  const handleScrollConsumed = useCallback((nonce: number) => {
+    setScrollRequest((current) => current?.nonce === nonce ? null : current);
+  }, []);
 
   const [sort, setSort] = useState<LedgerSort>("date");
   const [direction, setDirection] = useState<"asc" | "desc">("desc");
@@ -81,9 +86,11 @@ export default function DashboardPage() {
   const setSelectedDiagnostic = (value: string) => { setAnchorId(undefined); setSelectedDiagnosticState(value); };
   const setSearchQuery = (value: string) => { setAnchorId(undefined); setSearchQueryState(value); };
   const setSelectedBank = (value: string) => {
+    ledgerView.current += 1;
     setAnchorId(undefined);
-    setHighlightedId(null);
     setToast(null);
+    setStatus(null);
+    setIsSignOffOpen(false);
     setSelectedBankState(value);
   };
   const handleDateRangeChange = (from?: string, to?: string) => {
@@ -104,9 +111,17 @@ export default function DashboardPage() {
   const ledger = useLedgerRecords(query, anchorId);
   const { records, loading, pager } = ledger;
   const setRecords = pager.setRecords;
+  // Only the newest status request may write: a slow reply for another bank must not set this one's lock state.
+  const statusRequest = useRef(0);
   const loadStatus = useCallback(async () => {
-    setStatus(await fetchStatus(activeBatchId));
+    const request = ++statusRequest.current;
+    const view = ledgerView.current;
+    const next = await fetchStatus(activeBatchId);
+    if (request === statusRequest.current && view === ledgerView.current) setStatus(next);
   }, [activeBatchId]);
+  // Month-end close: a signed-off batch is read-only (the API answers 423 to writes).
+  const isLocked = Boolean(status?.is_locked);
+  const isBatchLockedError = (err: unknown) => (err as { code?: string } | null)?.code === "BATCH_LOCKED";
   const loadData = useCallback(async () => {
     setActionError(null);
     try {
@@ -120,6 +135,7 @@ export default function DashboardPage() {
   useEffect(() => { void loadStatus().catch(() => setActionError("Unable to load dashboard status.")); }, [loadStatus]);
 
   const openConflict = async (record: ReconciliationRecordItem) => {
+    if (isLocked) return;
     const request = ++conflictRequest.current;
     setConflictLoading(true);
     setActionError(null);
@@ -195,6 +211,8 @@ export default function DashboardPage() {
 
   // Handle single-click Approve with Optimistic UI & Undo Toast
   const handleApprove = async (recordId: string) => {
+    if (isLocked) return;
+    const view = ledgerView.current;
     const targetRecord = records.find((r) => r.id === recordId);
     if (!targetRecord) return;
 
@@ -211,34 +229,39 @@ export default function DashboardPage() {
       )
     );
 
-    setToast({
-      id: `toast-${Date.now()}`,
-      message: `Approved settlement match for ${targetRecord.bank_utr || "Record #" + targetRecord.id}`,
-      type: "approve",
-      recordId,
-      previousRecord: targetRecord,
-    });
-
     try {
       const updated = await approveRecord(recordId);
+      if (view !== ledgerView.current) return;
       setRecords((prev) => prev.map((r) => (r.id === recordId ? updated : r)));
+      setToast({
+        id: `toast-${Date.now()}`,
+        message: `Approved settlement match for ${targetRecord.bank_utr || "Record #" + targetRecord.id}`,
+        type: "approve",
+        recordId: updated.id,
+        previousRecord: targetRecord,
+      });
       await loadData();
     } catch (err) {
+      if (view !== ledgerView.current) return;
       console.error("Approve failed:", err);
       // Revert on error
       setRecords((prev) => prev.map((r) => (r.id === recordId ? targetRecord : r)));
+      if (isBatchLockedError(err)) void loadData();
       setToast({
         id: `toast-err-${Date.now()}`,
-        message: "Failed to save approval. Reverted changes.",
+        message: isBatchLockedError(err)
+          ? "This period was signed off. The ledger is read-only."
+          : "Failed to save approval. Reverted changes.",
         type: "deny",
         recordId,
-        previousRecord: targetRecord,
       });
     }
   };
 
   // Handle single-click Deny with Optimistic UI & Undo Toast
   const handleDeny = async (recordId: string) => {
+    if (isLocked) return;
+    const view = ledgerView.current;
     const targetRecord = records.find((r) => r.id === recordId);
     if (!targetRecord) return;
 
@@ -256,24 +279,28 @@ export default function DashboardPage() {
       )
     );
 
-    setToast({
-      id: `toast-${Date.now()}`,
-      message: `Moved ${targetRecord.bank_utr || "Record #" + targetRecord.id} to Exceptions`,
-      type: "deny",
-      recordId,
-      previousRecord: targetRecord,
-    });
-
     try {
       const updated = await denyRecord(recordId);
+      if (view !== ledgerView.current) return;
       setRecords((prev) => prev.map((r) => (r.id === recordId ? updated : r)));
+      setToast({
+        id: `toast-${Date.now()}`,
+        message: `Moved ${targetRecord.bank_utr || "Record #" + targetRecord.id} to Exceptions`,
+        type: "deny",
+        recordId: updated.id,
+        previousRecord: targetRecord,
+      });
       await loadData();
     } catch (err) {
+      if (view !== ledgerView.current) return;
       console.error("Deny failed:", err);
       setRecords((prev) => prev.map((r) => (r.id === recordId ? targetRecord : r)));
+      if (isBatchLockedError(err)) void loadData();
       setToast({
         id: `toast-err-${Date.now()}`,
-        message: "Failed to save denial. Reverted changes.",
+        message: isBatchLockedError(err)
+          ? "This period was signed off. The ledger is read-only."
+          : "Failed to save denial. Reverted changes.",
         type: "deny",
         recordId,
       });
@@ -282,27 +309,34 @@ export default function DashboardPage() {
 
   // Handle Undo from Toast
   const handleUndo = async () => {
-    if (!toast?.previousRecord) return;
-    const { previousRecord } = toast;
-    setRecords((prev) => prev.map((r) => (r.id === previousRecord.id ? previousRecord : r)));
+    if (isLocked || !toast?.previousRecord) return;
+    const view = ledgerView.current;
+    const { previousRecord, recordId } = toast;
+    if (!recordId) return;
+    setRecords((prev) => prev.map((r) => (r.id === recordId ? { ...previousRecord, id: recordId } : r)));
     setToast(null);
     try {
-      await revertRecord(previousRecord.id);
+      const updated = await revertRecord(recordId);
+      if (view !== ledgerView.current) return;
+      setRecords((prev) => prev.map((r) => (r.id === recordId ? updated : r)));
       await loadData();
     } catch (err) {
+      if (view !== ledgerView.current) return;
       console.error("Undo revert failed:", err);
       await loadData();
+      if (view !== ledgerView.current) return;
       setToast({
         id: `toast-undo-err-${Date.now()}`,
         message: "Failed to undo previous action on server.",
         type: "deny",
-        recordId: previousRecord.id,
+        recordId,
       });
     }
   };
 
   // Handle Batch Approve High-Confidence (≥90%)
   const handleBatchApprove = async () => {
+    if (isLocked) return;
     if (activeTab !== "ALL" && activeTab !== "SUGGESTED") return;
     setActionError(null);
     setBatchApproveLoading(true);
@@ -339,18 +373,21 @@ export default function DashboardPage() {
     chosenSettlementId: string,
     note?: string
   ) => {
+    // Throw, so the drawer shows the reason and stays open instead of closing as if it had resolved.
+    if (isLocked) throw new Error("This period was signed off. The ledger is read-only.");
     try {
       await resolveConflict(recordId, chosenSettlementId, note);
       await loadData();
     } catch (err) {
       console.error("Resolve conflict failed:", err);
+      if (isBatchLockedError(err)) void loadData();
       throw err;
     }
   };
 
   // Handle source record jump from Q&A
   const handleSelectRecordFromQa = (recordId: string) => {
-    setHighlightedId(recordId);
+    setIsQaOpen(false);
     setActiveTab("ALL"); // Reset filter so record is visible
     setSelectedDiagnostic("ALL");
     setSearchQuery("");
@@ -360,7 +397,7 @@ export default function DashboardPage() {
     setDirection("desc");
     setAnchorId(recordId);
     // The table is virtualized, so the row may not be in the DOM; let it scroll by index.
-    setScrollRequest({ id: recordId, nonce: Date.now() });
+    setScrollRequest({ id: recordId, nonce: ++scrollNonce.current });
   };
 
   const handleExportCsv = () => {
@@ -400,6 +437,11 @@ export default function DashboardPage() {
         onExportTally={handleExportTally}
         onExportXlsx={handleExportXlsx}
         periodDate={status?.last_reconciled_at}
+        onOpenSignOff={() => setIsSignOffOpen(true)}
+        isLocked={isLocked}
+        lockedBy={status?.locked_by}
+        lockedAt={status?.locked_at}
+        lockNote={status?.lock_note}
       />
 
       <TallyExportModal
@@ -456,6 +498,7 @@ export default function DashboardPage() {
               toDate={toDate}
               onDateRangeChange={handleDateRangeChange}
               periodDate={status?.last_reconciled_at}
+              isLocked={isLocked}
             />
 
              <ReconciliationTable
@@ -469,12 +512,13 @@ export default function DashboardPage() {
                 onRetry={pager.retry}
                 serverSort={{ field: sort, order: direction }}
                 onSortChange={(field, order) => { setSort(field); setDirection(order); setAnchorId(undefined); }}
-                highlightedRecordId={highlightedId}
                 scrollRequest={scrollRequest}
+                onScrollConsumed={handleScrollConsumed}
                 onApprove={handleApprove}
                 onDeny={handleDeny}
                 onOpenConflict={openConflict}
                 onOpenException={(r) => setExceptionTarget(r)}
+                isLocked={isLocked}
                 loading={loading}
               />
             </>
@@ -493,6 +537,15 @@ export default function DashboardPage() {
         batchId={activeBatchId}
         onClose={() => setIsUploadOpen(false)}
         onUploadSuccess={loadData}
+      />
+
+      {/* Month-end Close & Sign Off */}
+      <SignOffModal
+        isOpen={isSignOffOpen}
+        onClose={() => setIsSignOffOpen(false)}
+        batchId={activeBatchId}
+        periodDate={status?.last_reconciled_at}
+        onLocked={loadData}
       />
 
       {/* Demo Sync / Synthetic Seeder Modal */}

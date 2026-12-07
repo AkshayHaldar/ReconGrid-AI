@@ -44,12 +44,16 @@ export const DemoSyncModal: React.FC<DemoSyncModalProps> = ({
     setErrorMsg(null);
     try {
       const result = await triggerRazorpaySync(100, batchId);
+      const synced = `Synced ${result?.fetched_count ?? 0} Razorpay settlement(s)`;
       setSuccessMsg(
-        `Synced ${result?.fetched_count ?? 0} Razorpay settlement(s) for batch "${batchId}" and ran reconciliation.`
+        result?.reconciliation_triggered === false
+          ? `${synced}. Reconciliation did not run for batch "${batchId}": it has no statement rows or the period is signed off.`
+          : `${synced} for batch "${batchId}" and ran reconciliation.`
       );
       onSuccess();
     } catch (err: any) {
       setErrorMsg(err?.message || "Failed to sync Razorpay settlements. Check backend logs and API credentials.");
+      if (err?.code === "BATCH_LOCKED") onSuccess(); // reload so the dashboard shows the locked period
     } finally {
       setLoadingSync(false);
     }
@@ -67,6 +71,7 @@ export const DemoSyncModal: React.FC<DemoSyncModalProps> = ({
       onSuccess();
     } catch (err: any) {
       setErrorMsg("Seeding failed: " + (err?.message || "Unknown error"));
+      if (err?.code === "BATCH_LOCKED") onSuccess();
     } finally {
       setLoadingSeed(false);
     }
@@ -83,6 +88,7 @@ export const DemoSyncModal: React.FC<DemoSyncModalProps> = ({
       onSuccess();
     } catch (err: any) {
       setErrorMsg("Reset failed: " + (err?.message || "Unknown error"));
+      if (err?.code === "BATCH_LOCKED") onSuccess();
     } finally {
       setLoadingReset(false);
     }
