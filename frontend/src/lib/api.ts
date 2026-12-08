@@ -403,7 +403,8 @@ export async function resetDemoData(batchId: string = "default"): Promise<any> {
 export async function askQaAgent(
   query: string,
   contextRecordId?: string | null,
-  history?: Array<{ role: string; content: string }>
+  history?: Array<{ role: string; content: string }>,
+  batchId: string = "default"
 ): Promise<QaAskResponse> {
   const res = await fetch(`${getApiBase()}/qa/ask`, {
     method: "POST",
@@ -412,6 +413,7 @@ export async function askQaAgent(
       query,
       context_record_id: contextRecordId,
       history: history || [],
+      batch_id: batchId,
     }),
   });
   if (!res.ok) throw new Error("Failed to consult Settlement Q&A Agent");

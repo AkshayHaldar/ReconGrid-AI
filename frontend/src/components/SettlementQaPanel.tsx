@@ -21,6 +21,7 @@ interface SettlementQaPanelProps {
   isOpen: boolean;
   onClose: () => void;
   onSelectRecord: (recordId: string) => void;
+  batchId?: string;
 }
 
 interface MessageItem {
@@ -116,6 +117,7 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
   isOpen,
   onClose,
   onSelectRecord,
+  batchId = "default",
 }) => {
   const [tabs, setTabs] = useState<ChatTab[]>([createInitialTab(1)]);
   const [activeTabId, setActiveTabId] = useState<string>(tabs[0].id);
@@ -226,7 +228,8 @@ export const SettlementQaPanel: React.FC<SettlementQaPanelProps> = ({
       const response: QaAskResponse = await askQaAgent(
         q,
         activeTab.activeRecordId,
-        historyPayload
+        historyPayload,
+        batchId
       );
 
       const agentMsg: MessageItem = {

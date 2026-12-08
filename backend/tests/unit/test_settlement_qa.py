@@ -568,3 +568,109 @@ async def test_local_vllm_keyless_general_qa_defaults_url():
 
     assert res.answer == "ReconGrid local vLLM answer."
     assert post_mock.call_args.args[0] == "http://localhost:8000/v1/chat/completions"
+
+
+@pytest.mark.asyncio
+async def test_answer_query_uses_requested_batch_id_for_summary():
+    """answer_query queries summary metrics for the requested batch_id instead of hardcoding default."""
+    repo = AsyncMock()
+    repo.session = object()
+    repo.find_reconciliation_record.return_value = None
+    repo.log_interaction = AsyncMock()
+
+    recon_repo_instance = AsyncMock()
+    recon_repo_instance.get_summary_metrics.return_value = {
+        "total_records": 42,
+        "matched_count": 40,
+        "match_rate_percentage": 95.2,
+        "suggested_count": 1,
+        "conflict_count": 0,
+        "exception_count": 1,
+        "pending_count": 0,
+        "total_ingested_amount": Decimal("100000.00"),
+        "total_reconciled_amount": Decimal("95000.00"),
+        "total_ca_review_amount": Decimal("2500.00"),
+        "total_unresolved_variance": Decimal("2500.00"),
+        "matched_exact_count": 40,
+        "matched_fee_delta_count": 0,
+    }
+    agent = SettlementQaAgent(repo)
+
+    with patch("app.repositories.reconciliation_repo.ReconciliationRepository", return_value=recon_repo_instance):
+        res = await agent.answer_query("What is the match rate?", batch_id="hdfc_q4")
+        recon_repo_instance.get_summary_metrics.assert_awaited_once_with("hdfc_q4")
+        assert "95.2%" in res.answer
+
+        recon_repo_instance.get_summary_metrics.reset_mock()
+        await agent.answer_query("What is the match rate?", batch_id="   ")
+        recon_repo_instance.get_summary_metrics.assert_awaited_once_with("default")
+
+
+@pytest.mark.asyncio
+async def test_llm_narration_includes_human_action_and_guardrail_allows_it():
+    """Narration prompt includes human_action, retrieved_data exposes it, and guardrail allows tokens from it."""
+    now = datetime.now(UTC)
+    bank = BankTransaction(
+        id="b_ha",
+        amount=Decimal("25000.00"),
+        date=now,
+        direction="CREDIT",
+        utr="CMS999000",
+        description="CMS/999000",
+        row_hash="h_ha",
+    )
+    rzp = RazorpaySettlement(
+        id="r_ha",
+        settlement_id="setl_HumanAct01",
+        amount=Decimal("25000.00"),
+        gross_amount=Decimal("25000.00"),
+        fees=Decimal("0.00"),
+        tax=Decimal("0.00"),
+        utr="CMS999000",
+        settlement_created_at=now,
+    )
+    log = ReconciliationLog(
+        id="l_ha",
+        bank_tx_id="b_ha",
+        rzp_settlement_id="r_ha",
+        match_status="MATCHED",
+        match_tier="TIER_2",
+        diagnostic_type="EXACT_MATCH",
+        diagnostic_note="Fuzzy narration matched",
+        human_action="APPROVED_BY_CA_101",
+        bank_transaction=bank,
+        rzp_settlement=rzp,
+        matched_at=now,
+    )
+    repo = AsyncMock()
+    repo.find_reconciliation_record.return_value = log
+    repo.log_interaction = AsyncMock()
+    agent = SettlementQaAgent(repo)
+
+    llm_resp = MagicMock(status_code=200)
+    llm_resp.json.return_value = {
+        "choices": [
+            {
+                "message": {
+                    "content": "Settlement setl_HumanAct01 for 25000.00 was resolved with action APPROVED_BY_CA_101."
+                }
+            }
+        ]
+    }
+    post_mock = AsyncMock(return_value=llm_resp)
+
+    with (
+        patch.object(settings, "LLM_PROVIDER", "ollama"),
+        patch.object(settings, "LLM_API_KEY", ""),
+        patch.object(settings, "LLM_BASE_URL", "http://localhost:11434/v1"),
+        patch.object(settings, "LLM_MODEL", "llama3.1:8b"),
+        patch("httpx.AsyncClient.post", post_mock),
+    ):
+        res = await agent.answer_query("Explain setl_HumanAct01")
+
+    sent_messages = post_mock.call_args.kwargs["json"]["messages"]
+    system_prompt = sent_messages[0]["content"]
+    assert "Human CA Action: APPROVED_BY_CA_101" in system_prompt
+    assert res.guardrail_rejected is False
+    assert res.retrieved_data is not None
+    assert res.retrieved_data["human_action"] == "APPROVED_BY_CA_101"

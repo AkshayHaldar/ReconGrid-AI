@@ -87,10 +87,13 @@ def extract_record_numbers(log: ReconciliationLog) -> set[str]:
             for k, v in raw_payload.items():
                 add_num(v)
 
-    # Diagnostic note fields
+    # Diagnostic note and human CA action fields
     diag_note = getattr(log, "diagnostic_note", None)
     if diag_note:
         allowed.update(extract_numeric_tokens(diag_note))
+    human_action = getattr(log, "human_action", None)
+    if human_action:
+        allowed.update(extract_numeric_tokens(human_action))
 
     # Explicit GST rate addition ONLY for relevant diagnostic types
     diag_type = getattr(log, "diagnostic_type", None)

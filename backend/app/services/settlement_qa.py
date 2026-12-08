@@ -741,9 +741,11 @@ class SettlementQaAgent:
         query: str,
         context_record_id: str | None = None,
         history: list | None = None,
+        batch_id: str = "default",
     ) -> QaAskResponse:
         """Processes natural language CA query with multi-turn memory, deterministic retrieval, and guardrailed narration."""
         clean_query = query.strip()
+        effective_batch_id = (batch_id or "default").strip() or "default"
         now = datetime.now(UTC)
 
         # 0. Fetch live dashboard metrics for context
@@ -754,7 +756,7 @@ class SettlementQaAgent:
                 from app.repositories.reconciliation_repo import ReconciliationRepository
 
                 recon_repo = ReconciliationRepository(session)
-                summary_metrics = await recon_repo.get_summary_metrics("default")
+                summary_metrics = await recon_repo.get_summary_metrics(effective_batch_id)
             except Exception as ex:
                 logger.warning("qa_fetch_summary_failed", error=str(ex))
 
@@ -930,6 +932,7 @@ class SettlementQaAgent:
             "diagnostic_type": source_log.diagnostic_type,
             "delta_amount": str(source_log.delta_amount),
             "diagnostic_note": source_log.diagnostic_note,
+            "human_action": source_log.human_action,
             "bank_amount": str(source_log.bank_transaction.amount) if source_log.bank_transaction else None,
             "bank_utr": source_log.bank_transaction.utr if source_log.bank_transaction else None,
             "settlement_id": source_log.rzp_settlement.settlement_id if source_log.rzp_settlement else None,
@@ -1053,6 +1056,7 @@ class SettlementQaAgent:
             f"- Diagnostic Type: {log.diagnostic_type}\n"
             f"- Delta: {log.delta_amount}\n"
             f"- Note: {log.diagnostic_note}\n"
+            f"- Human CA Action: {log.human_action or 'None'}\n"
             f"- Bank Amount: {log.bank_transaction.amount if log.bank_transaction else 'N/A'}\n"
             f"- Settlement ID: {log.rzp_settlement.settlement_id if log.rzp_settlement else 'N/A'}\n"
         )
