@@ -99,7 +99,7 @@ All frontend API calls are routed to `http://localhost:8000/api/v1` via `fronten
 |---|---|---|---|---|
 | `GET` | `/reconciliation/{batch_id}/status` | Aggregated reconciliation stats | Path: `batch_id` | `ApiResponse[ReconciliationStatusResponse]` |
 | `GET` | `/reconciliation/{batch_id}/scorecard` | Tiered audit metrics and exception list | Path: `batch_id` | `ApiResponse[ScorecardResponse]` |
-| `GET` | `/reconciliation/{batch_id}/waterfall` | Full-batch fee, GST, TDS and refund waterfall against net bank inflow | Path: `batch_id` | `ApiResponse` containing waterfall breakdown |
+| `GET` | `/reconciliation/{batch_id}/waterfall` | Full-batch fee, GST, TDS and refund waterfall against net bank inflow | Path: `batch_id` | `ApiResponse[FeeWaterfallResponse]` |
 | `GET` | `/reconciliation/{batch_id}/records` | Filtered, paginated ledger records | Path: `batch_id`; query: `status`, `q`, `page`, `page_size`, `cursor`, `limit`, `diagnostic`, `sort`, `direction`, `anchor_id`, `settlement_id`, `from_date`, `to_date`, `waterfall_stage` | `ApiResponse[ReconciliationRecordListResponse]` |
 | `POST` | `/reconciliation/records/{record_id}/approve` | Approve a suggested match | Body: `ActionRequest` (optional note) | `ApiResponse[ReconciliationRecordItem]` |
 | `POST` | `/reconciliation/records/{record_id}/deny` | Move suggestion to exception | Body: `ActionRequest` (optional note) | `ApiResponse[ReconciliationRecordItem]` |
@@ -107,7 +107,7 @@ All frontend API calls are routed to `http://localhost:8000/api/v1` via `fronten
 | `POST` | `/reconciliation/records/{record_id}/resolve-conflict` | Resolve or dismiss a multi-candidate conflict | Body: `ConflictResolveRequest` (`chosen_settlement_id`, optional `note`) | `ApiResponse[ReconciliationRecordItem]` |
 | `POST` | `/reconciliation/{batch_id}/batch-approve` | Approve high-confidence suggestions | Body: `BatchApproveRequest` (`min_confidence`) | `ApiResponse[BatchApproveResponse]` |
 | `GET` | `/reconciliation/{batch_id}/lock` | Read the sign-off record for a locked batch or its live pre-flight checklist | Path: `batch_id` | `ApiResponse[BatchLockStatus]` |
-| `POST` | `/reconciliation/{batch_id}/lock` | Lock and sign off the batch; pre-flight failures return `422`, and an already locked batch returns `409` | Body: `LockBatchRequest` (`locked_by`, optional `lock_note`) | `ApiResponse[BatchLockStatus]` |
+| `POST` | `/reconciliation/{batch_id}/lock` | Lock and sign off the batch; pre-flight failures return `422`, already locked batches return `409`, and locked batches return `423` on approve, deny, revert, resolve-conflict, batch-approve, and uploads | Body: `LockBatchRequest` (`locked_by`, optional `lock_note`) | `ApiResponse[BatchLockStatus]` |
 | `GET` | `/reconciliation/{batch_id}/export` | Download complete audit ledger | Path: `batch_id` | CSV file |
 | `GET` | `/reconciliation/{batch_id}/export-xlsx` | Download styled workbook | Path: `batch_id` | XLSX file |
 | `GET` | `/reconciliation/{batch_id}/export-tally-xml` | Download Tally journal vouchers | Path: `batch_id`; query: `bank_ledger`, `charges_ledger`, `gst_ledger`, `clearing_ledger` | XML file |
