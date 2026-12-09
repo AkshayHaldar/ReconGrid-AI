@@ -5,7 +5,7 @@ import binascii
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.secret_format import sealed_blob
@@ -33,6 +33,14 @@ class Settings(BaseSettings):
     # Job Queue / Cache
     REDIS_URL: str = "redis://localhost:6379/0"
 
+    # Webhook outbox worker (python -m app.worker). Accepted settlement webhooks are stored as QUEUED rows.
+    # With inline reconcile on, the API reconciles them right after acknowledging and the worker only takes
+    # rows still QUEUED after WEBHOOK_STALE_AFTER_SECONDS (crash or restart). With it off, the worker owns
+    # every queued event and picks it up on its next poll.
+    WEBHOOK_INLINE_RECONCILE: bool = True
+    WEBHOOK_STALE_AFTER_SECONDS: int = Field(default=60, ge=0)
+    WEBHOOK_WORKER_POLL_SECONDS: float = Field(default=5.0, gt=0)
+
     # App Config
     ENV: Literal["development", "production", "testing"] = "development"
     DEBUG_ERRORS: bool = False
@@ -53,7 +61,7 @@ class Settings(BaseSettings):
     SETTLEMENT_PENDING_WINDOW_DAYS: int = 5
 
     # Settlement Q&A Agent & OCR
-    LLM_PROVIDER: str = "nvidia"  # "nvidia", "openai", or "anthropic"
+    LLM_PROVIDER: str = "nvidia"  # "nvidia", "openai", "anthropic", "ollama", or "vllm"
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "meta/llama-3.1-70b-instruct"
     LLM_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
@@ -61,6 +69,9 @@ class Settings(BaseSettings):
     # OCR / Vision Configuration (Optional for scanned PDFs)
     OCR_API_KEY: str = ""
     OCR_PROVIDER: str = "gemini"  # "gemini", "openai", "ocr_space"
+    OCR_GEMINI_MODEL: str = "gemini-1.5-flash"
+    OCR_OPENAI_MODEL: str = "gpt-4o-mini"
+    OCR_OPENAI_BASE_URL: str = "https://api.openai.com/v1"
     GEMINI_API_KEY: str = ""
 
     # Feature Flags

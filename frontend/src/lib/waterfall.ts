@@ -1,226 +1,25 @@
-import {
-  DiagnosticType,
-  FeeWaterfallBreakdown,
-  FeeWaterfallStage,
-  ReconciliationRecordItem,
-  ReconciliationStatus,
-  WaterfallSegmentId,
-} from "./types";
-import { formatINR } from "./formatters";
+import { FeeWaterfall, FeeWaterfallStage, WaterfallSegmentId } from "./types";
+import { formatDecimalINR } from "./formatters";
 
-/**
- * Rounds a number strictly to two decimal places (paise precision)
- * avoiding IEEE-754 floating point drift.
- */
-export function roundToPaise(val: number): number {
-  return Math.round((val + Number.EPSILON) * 100) / 100;
-}
-
-/**
- * Safely parses any raw string/number into a positive numeric rupee value.
- */
-export function parseRupeeValue(val: string | number | null | undefined): number {
-  if (val === null || val === undefined || val === "") return 0;
-  if (typeof val === "number") {
-    return Number.isFinite(val) ? Math.abs(val) : 0;
-  }
-  const clean = val.replace(/[₹,\s]/g, "").trim();
-  const num = Number(clean);
-  return Number.isFinite(num) ? Math.abs(num) : 0;
-}
-
-export interface RecordFeeDecomposition {
-  recordGross: number;
-  mdrFee: number;
-  gstTax: number;
-  tds: number;
-  netBank: number;
-  isCredit: boolean;
-}
-
-/**
- * Extracts and decomposes fees, taxes, and gross amount for a single reconciliation record.
- * Ensures the conservation rule: recordGross = netBank + mdrFee + gstTax + tds.
- */
-export function extractRecordFeeDecomposition(
-  r: ReconciliationRecordItem
-): RecordFeeDecomposition {
-  const bankAmt = parseRupeeValue(r.bank_amount);
-  const isCredit = r.bank_direction !== "DEBIT";
-
-  let rzpFee = parseRupeeValue(r.rzp_fees);
-  let rzpTax = parseRupeeValue(r.rzp_tax);
-  const rzpGross = parseRupeeValue(r.rzp_gross_amount);
-  const rzpNet = parseRupeeValue(r.rzp_amount);
-  const delta = parseRupeeValue(r.delta_amount);
-  let tds = 0;
-
-  // 1. Check raw_rzp_payload for explicit TDS fields if available
-  if (r.raw_rzp_payload) {
-    if (r.raw_rzp_payload.tds !== undefined) {
-      tds = parseRupeeValue(r.raw_rzp_payload.tds);
-    } else if (r.raw_rzp_payload.tds_194o !== undefined) {
-      tds = parseRupeeValue(r.raw_rzp_payload.tds_194o);
-    }
-  }
-
-  // 2. Parse Section 194-O TDS from diagnostic_note if explicit
-  if (tds === 0 && r.diagnostic_type === "TDS_194O_DEDUCTION" && r.diagnostic_note) {
-    const match = r.diagnostic_note.match(
-      /1%\s*TDS[^(]*\((?:₹|INR|Rs\.?)?\s*([\d,.]+)\)/i
-    );
-    if (match) {
-      tds = parseRupeeValue(match[1]);
-    }
-  }
-
-  // 3. Mathematical reconstruction for TDS_194O_DEDUCTION if not yet isolated
-  if (tds === 0 && r.diagnostic_type === "TDS_194O_DEDUCTION") {
-    if (rzpGross > 0) {
-      tds = roundToPaise(rzpGross * 0.01);
-      if (rzpFee === 0) rzpFee = roundToPaise(rzpGross * 0.02);
-      if (rzpTax === 0) rzpTax = roundToPaise(rzpFee * 0.18);
-    } else if (delta > 0) {
-      // Standard decomposition: 2% MDR + 0.36% GST (18% on MDR) + 1% TDS = 3.36% delta
-      const estGross = delta / 0.0336;
-      tds = roundToPaise(estGross * 0.01);
-      if (rzpFee === 0) rzpFee = roundToPaise(estGross * 0.02);
-      if (rzpTax === 0) rzpTax = roundToPaise(rzpFee * 0.18);
-    }
-  }
-
-  // 4. Mathematical reconstruction for FEE_DEDUCTION if fees/tax are not populated
-  if (
-    r.diagnostic_type === "FEE_DEDUCTION" &&
-    rzpFee === 0 &&
-    rzpTax === 0 &&
-    delta > 0
-  ) {
-    // delta = fee * 1.18
-    rzpFee = roundToPaise(delta / 1.18);
-    rzpTax = roundToPaise(delta - rzpFee);
-  }
-
-  // 5. Establish exact gross amount conserving: Gross = Net + Fees + Tax + TDS
-  let recordGross = 0;
-  const deductions = roundToPaise(rzpFee + rzpTax + tds);
-
-  if (rzpGross > 0 && Math.abs(rzpGross - (bankAmt + deductions)) <= 1.0) {
-    recordGross = rzpGross;
-  } else if (deductions > 0) {
-    recordGross = roundToPaise(bankAmt + deductions);
-  } else if (rzpNet > 0) {
-    recordGross = rzpNet;
-  } else {
-    recordGross = bankAmt;
-  }
-
-  // Final sanity clamp: ensure Gross >= Net + Deductions
-  if (recordGross < bankAmt + deductions) {
-    recordGross = roundToPaise(bankAmt + deductions);
-  }
-
+/** Display strings of one server amount. No arithmetic happens on the client. */
+function figures(amount: string, shareOfGross: string) {
   return {
-    recordGross,
-    mdrFee: rzpFee,
-    gstTax: rzpTax,
-    tds,
-    netBank: bankAmt,
-    isCredit,
+    formattedAmount: formatDecimalINR(amount),
+    shareOfGross,
+    isPositive: !amount.startsWith("-") && /[1-9]/.test(amount),
   };
 }
 
-/**
- * Computes aggregated fee & tax waterfall breakdown from active reconciliation records.
- * Mathematically guarantees: Gross − (Fees + GST + TDS) = Net Bank Inflow.
- */
-export function computeFeeWaterfall(
-  records: ReconciliationRecordItem[] = [],
-  status?: ReconciliationStatus | null
-): FeeWaterfallBreakdown {
-  let grossAmount = 0;
-  let mdrFeeAmount = 0;
-  let gstTaxAmount = 0;
-  let tdsAmount = 0;
-  let netBankAmount = 0;
-
-  let totalTransactions = 0;
-  let mdrFeeCount = 0;
-  let gstTaxCount = 0;
-  let tdsCount = 0;
-  let netBankCount = 0;
-
-  if (records && records.length > 0) {
-    for (const r of records) {
-      totalTransactions++;
-      const decomp = extractRecordFeeDecomposition(r);
-
-      grossAmount += decomp.recordGross;
-      netBankAmount += decomp.netBank;
-
-      if (decomp.isCredit) {
-        netBankCount++;
-      }
-
-      if (decomp.mdrFee > 0) {
-        mdrFeeAmount += decomp.mdrFee;
-        mdrFeeCount++;
-      }
-
-      if (decomp.gstTax > 0) {
-        gstTaxAmount += decomp.gstTax;
-        gstTaxCount++;
-      }
-
-      if (decomp.tds > 0) {
-        tdsAmount += decomp.tds;
-        tdsCount++;
-      }
-    }
-  } else if (status) {
-    // Fallback estimation from status summary if records are not yet fetched
-    const ingested = parseRupeeValue(status.total_ingested_amount);
-    const reconciled = parseRupeeValue(status.total_reconciled_amount);
-
-    grossAmount = ingested > 0 ? ingested : reconciled;
-    netBankAmount = reconciled > 0 ? reconciled : ingested;
-    totalTransactions = status.total_records || 0;
-    netBankCount = status.matched_count || 0;
-  }
-
-  // Quantize all totals to paise
-  grossAmount = roundToPaise(grossAmount);
-  mdrFeeAmount = roundToPaise(mdrFeeAmount);
-  gstTaxAmount = roundToPaise(gstTaxAmount);
-  tdsAmount = roundToPaise(tdsAmount);
-  netBankAmount = roundToPaise(netBankAmount);
-
-  const totalDeductions = roundToPaise(mdrFeeAmount + gstTaxAmount + tdsAmount);
-
-  // Mathematical conservation variance
-  // In a balanced batch: Gross - Total Deductions = Net Bank Amount
-  const varianceAmount = roundToPaise(
-    Math.abs(grossAmount - (totalDeductions + netBankAmount))
-  );
-  const isInBalance = varianceAmount <= 0.05; // Paired tolerance within 5 paise rounding noise
-
-  // Percentages relative to Gross
-  const calcPct = (amt: number): number => {
-    if (grossAmount <= 0) return 0;
-    return roundToPaise((amt / grossAmount) * 100);
-  };
-
-  const stages: FeeWaterfallStage[] = [
+/** The waterfall cards, in order, for the server's full-batch figures. */
+export function buildWaterfallStages(w: FeeWaterfall): FeeWaterfallStage[] {
+  const hasGross = figures(w.gross_volume, "").isPositive;
+  return [
     {
       id: "GROSS",
       label: "Gross Settlement Volume",
       shortLabel: "Gross GMV",
-      amount: grossAmount,
-      formattedAmount: formatINR(grossAmount),
-      percentageOfGross: 100.0,
-      transactionCount: totalTransactions,
-      diagnosticFilter: "ALL",
-      statusTabFilter: "ALL",
+      ...figures(w.gross_volume, hasGross ? "100.00" : "0.00"),
+      transactionCount: w.stage_counts.gross_volume,
       color: {
         bg: "bg-slate-900/60",
         border: "border-slate-700/80",
@@ -235,14 +34,9 @@ export function computeFeeWaterfall(
     {
       id: "MDR_FEE",
       label: "MDR Gateway Fee",
-      shortLabel: "MDR (2%)",
-      rateLabel: "2.00%",
-      amount: mdrFeeAmount,
-      formattedAmount: formatINR(mdrFeeAmount),
-      percentageOfGross: calcPct(mdrFeeAmount),
-      transactionCount: mdrFeeCount,
-      diagnosticFilter: "FEE_DEDUCTION",
-      statusTabFilter: null,
+      shortLabel: "MDR",
+      ...figures(w.mdr_fees, w.share_of_gross.mdr_fees),
+      transactionCount: w.stage_counts.mdr_fees,
       color: {
         bg: "bg-indigo-950/40",
         border: "border-indigo-800/60",
@@ -257,14 +51,9 @@ export function computeFeeWaterfall(
     {
       id: "GST_TAX",
       label: "GST on Gateway Fee",
-      shortLabel: "GST (18%)",
-      rateLabel: "18.00%",
-      amount: gstTaxAmount,
-      formattedAmount: formatINR(gstTaxAmount),
-      percentageOfGross: calcPct(gstTaxAmount),
-      transactionCount: gstTaxCount,
-      diagnosticFilter: "FEE_DEDUCTION",
-      statusTabFilter: null,
+      shortLabel: "GST on fee",
+      ...figures(w.gst_on_fees, w.share_of_gross.gst_on_fees),
+      transactionCount: w.stage_counts.gst_on_fees,
       color: {
         bg: "bg-amber-950/40",
         border: "border-amber-800/60",
@@ -279,14 +68,9 @@ export function computeFeeWaterfall(
     {
       id: "TDS_194O",
       label: "Section 194-O TDS",
-      shortLabel: "1% TDS (194-O)",
-      rateLabel: "1.00%",
-      amount: tdsAmount,
-      formattedAmount: formatINR(tdsAmount),
-      percentageOfGross: calcPct(tdsAmount),
-      transactionCount: tdsCount,
-      diagnosticFilter: "TDS_194O_DEDUCTION",
-      statusTabFilter: null,
+      shortLabel: "TDS (194-O)",
+      ...figures(w.tds_194o, w.share_of_gross.tds_194o),
+      transactionCount: w.stage_counts.tds_194o,
       color: {
         bg: "bg-violet-950/40",
         border: "border-violet-800/60",
@@ -299,16 +83,29 @@ export function computeFeeWaterfall(
         "1% Tax Deducted at Source on gross e-commerce marketplace payouts mandated under Section 194-O",
     },
     {
+      id: "REFUNDS",
+      label: "Refund Deductions",
+      shortLabel: "Refunds",
+      ...figures(w.refund_deductions, w.share_of_gross.refund_deductions),
+      transactionCount: w.stage_counts.refund_deductions,
+      color: {
+        bg: "bg-rose-950/40",
+        border: "border-rose-800/60",
+        text: "text-rose-300",
+        hoverBg: "hover:bg-rose-900/50",
+        barBg: "bg-rose-500",
+        badgeBg: "bg-rose-950/80 text-rose-300 border-rose-700",
+      },
+      description:
+        "Customer refunds recovered by the gateway from the settlements in this batch",
+    },
+    {
       id: "NET_CREDIT",
       label: "Net Bank Inflow",
       shortLabel: "Net Inflow",
       rateLabel: "Net",
-      amount: netBankAmount,
-      formattedAmount: formatINR(netBankAmount),
-      percentageOfGross: calcPct(netBankAmount),
-      transactionCount: netBankCount,
-      diagnosticFilter: "ALL",
-      statusTabFilter: "MATCHED",
+      ...figures(w.net_bank_inflow, w.share_of_gross.net_bank_inflow),
+      transactionCount: w.stage_counts.net_bank_inflow,
       color: {
         bg: "bg-emerald-950/40",
         border: "border-emerald-800/60",
@@ -318,24 +115,18 @@ export function computeFeeWaterfall(
         badgeBg: "bg-emerald-950/80 text-emerald-300 border-emerald-700",
       },
       description:
-        "Actual net funds credited to the corporate bank account after fee and tax deductions",
+        "Bank credits less debits of every ledger row linked to a settlement, resolved or not",
     },
   ];
+}
 
-  return {
-    grossAmount,
-    mdrFeeAmount,
-    gstTaxAmount,
-    tdsAmount,
-    netBankAmount,
-    totalDeductions,
-    varianceAmount,
-    isInBalance,
-    totalTransactions,
-    mdrFeeCount,
-    gstTaxCount,
-    tdsCount,
-    netBankCount,
-    stages,
-  };
+/**
+ * The stage filter after a card is clicked: the card's own rows, or none when it was already selected.
+ * The server applies it (`waterfall_stage`), so the ledger lists the same rows the card counts and sums.
+ */
+export function stageAfterClick(
+  active: WaterfallSegmentId | null,
+  clicked: WaterfallSegmentId
+): WaterfallSegmentId | null {
+  return active === clicked ? null : clicked;
 }

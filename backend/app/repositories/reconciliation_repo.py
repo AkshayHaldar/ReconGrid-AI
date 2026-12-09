@@ -1,9 +1,10 @@
 """Reconciliation repository layer for immutable logs and ledger queries."""
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import Row, and_, func, or_, select, text, update
@@ -12,11 +13,15 @@ from sqlalchemy.orm import selectinload
 
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
-from app.models.reconciliation_log import ReconciliationLog, audit_columns, row_matches_seal
+from app.models.reconciliation_log import ReconciliationBatch, ReconciliationLog, audit_columns
 from app.utils.ledger_cursor import decode_cursor, encode_cursor, query_scope
 from app.utils.money import to_decimal
 
 CHAIN_STREAM_CHUNK = 1000  # rows fetched per round trip when walking a whole batch
+
+
+class StaleDecisionError(Exception):
+    """A parent decision changed before its replacement could be recorded."""
 
 
 class ReconciliationRepository:
@@ -68,6 +73,20 @@ class ReconciliationRepository:
         await self.session.execute(stmt)
         await self.session.flush()
 
+    async def get_batch(self, batch_id: str) -> ReconciliationBatch | None:
+        """Period-close metadata for a batch, or None when it was never signed off."""
+        result = await self.session.execute(select(ReconciliationBatch).where(ReconciliationBatch.batch_id == batch_id))
+        return result.scalar_one_or_none()
+
+    async def get_locked_batch(self, batch_id: str) -> ReconciliationBatch | None:
+        """The batch row if (and only if) the batch is locked."""
+        batch = await self.get_batch(batch_id)
+        return batch if batch is not None and batch.is_locked else None
+
+    async def get_batch_id_for_log(self, log_id: str) -> str | None:
+        result = await self.session.execute(select(ReconciliationLog.batch_id).where(ReconciliationLog.id == log_id))
+        return result.scalar_one_or_none()
+
     async def get_by_id(self, log_id: str) -> ReconciliationLog | None:
         stmt = (
             select(ReconciliationLog)
@@ -76,55 +95,110 @@ class ReconciliationRepository:
                 selectinload(ReconciliationLog.rzp_settlement),
             )
             .where(ReconciliationLog.id == log_id)
+            .execution_options(populate_existing=True)
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def lock_human_decisions(self, batch_id: str) -> None:
+        if self.session.get_bind().dialect.name == "postgresql":
+            await self.session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:batch))"), {"batch": f"recon-audit:{batch_id}"}
+            )
+
+    async def append_decisions(
+        self,
+        transitions: Sequence[tuple[ReconciliationLog, dict[str, object]]],
+    ) -> list[ReconciliationLog]:
+        """Supersede parents, then append their successors in the same transaction."""
+        replacements = {}
+        for current, changes in sorted(transitions, key=lambda pair: pair[0].id):
+            successor_id = str(uuid4())
+            claimed = await self.session.scalar(
+                update(ReconciliationLog)
+                .where(
+                    ReconciliationLog.id == current.id,
+                    ReconciliationLog.superseded.is_(False),
+                    ReconciliationLog.match_status == current.match_status,
+                    ReconciliationLog.human_action == current.human_action,
+                )
+                .values(superseded=True, superseded_by_id=successor_id)
+                .returning(ReconciliationLog.id)
+            )
+            if claimed is None:
+                raise StaleDecisionError(current.id)
+            replacements[current.id] = {
+                "id": successor_id,
+                "batch_id": current.batch_id,
+                "bank_tx_id": current.bank_tx_id,
+                "rzp_settlement_id": current.rzp_settlement_id,
+                "match_status": current.match_status,
+                "match_tier": current.match_tier,
+                "confidence_score": current.confidence_score,
+                "delta_amount": current.delta_amount,
+                "diagnostic_type": current.diagnostic_type,
+                "diagnostic_note": current.diagnostic_note,
+                "human_action": current.human_action,
+                **changes,
+            }
+        return await self.add_logs_bulk([replacements[current.id] for current, _ in transitions])
+
+    async def has_other_settlement_claim(
+        self, current: ReconciliationLog, settlement_id: str, *, include_suggestions: bool
+    ) -> bool:
+        statuses = ("MATCHED", "SUGGESTED") if include_suggestions else ("MATCHED",)
+        return (
+            await self.session.scalar(
+                select(ReconciliationLog.id)
+                .where(
+                    ReconciliationLog.batch_id == current.batch_id,
+                    ReconciliationLog.rzp_settlement_id == settlement_id,
+                    ReconciliationLog.superseded.is_(False),
+                    ReconciliationLog.match_status.in_(statuses),
+                    ReconciliationLog.id != current.id,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
     async def batch_approve_suggestions(self, batch_id: str, min_confidence: float) -> int:
-        """Approve eligible active suggestions with one atomic conditional UPDATE."""
+        """Append approvals for suggestions with no competing settlement claim."""
+        await self.lock_human_decisions(batch_id)
         suffix = f" [Batch Approved >= {min_confidence * 100:g}% by CA]"
-        conditions = (
+        competing = (
+            select(ReconciliationLog.rzp_settlement_id)
+            .where(
+                ReconciliationLog.batch_id == batch_id,
+                ReconciliationLog.superseded.is_(False),
+                ReconciliationLog.match_status.in_(("MATCHED", "SUGGESTED")),
+                ReconciliationLog.rzp_settlement_id.is_not(None),
+            )
+            .group_by(ReconciliationLog.rzp_settlement_id)
+            .having(func.count() > 1)
+        )
+        stmt = select(ReconciliationLog).where(
             ReconciliationLog.batch_id == batch_id,
             ReconciliationLog.match_status == "SUGGESTED",
             ReconciliationLog.confidence_score >= min_confidence,
-            ReconciliationLog.superseded == False,
+            ReconciliationLog.superseded.is_(False),
+            or_(ReconciliationLog.rzp_settlement_id.is_(None), ReconciliationLog.rzp_settlement_id.not_in(competing)),
         )
-        # The bulk UPDATE bypasses the ORM, so note which rows still match their seal before it runs.
-        # Only those are re-sealed afterwards; a row edited with plain SQL keeps its old hash and stays flagged.
-        intact_ids: set[str] = set()
-        before = await self.session.stream(
-            select(*audit_columns()).where(*conditions).execution_options(yield_per=CHAIN_STREAM_CHUNK)
+        candidates = (await self.session.scalars(stmt)).all()
+        decisions = await self.append_decisions(
+            [
+                (
+                    row,
+                    {
+                        "match_status": "MATCHED",
+                        "human_action": "APPROVED",
+                        "diagnostic_note": row.diagnostic_note + suffix,
+                    },
+                )
+                for row in candidates
+            ]
         )
-        try:
-            async for row in before:
-                if row_matches_seal(row):
-                    intact_ids.add(row.id)
-        finally:
-            await before.close()
-
-        stmt = (
-            update(ReconciliationLog)
-            .where(*conditions)
-            .values(
-                match_status="MATCHED",
-                human_action="APPROVED",
-                diagnostic_note=func.coalesce(ReconciliationLog.diagnostic_note, "") + suffix,
-            )
-            .returning(ReconciliationLog.id)
-        )
-        result = await self.session.execute(stmt)
-        approved_ids = list(result.scalars().all())
-        to_seal = [log_id for log_id in approved_ids if log_id in intact_ids]
-        for start in range(0, len(to_seal), 500):
-            touched = await self.session.execute(
-                select(ReconciliationLog)
-                .where(ReconciliationLog.id.in_(to_seal[start : start + 500]))
-                .execution_options(populate_existing=True)
-            )
-            for log in touched.scalars():
-                log.seal()
-            await self.session.flush()
-        return len(approved_ids)
+        return len(decisions)
 
     async def stream_chain_rows(self, batch_id: str) -> AsyncIterator[Row[Any]]:
         """Audit columns of every log of the batch (superseded ones included) in chain order, read in chunks.
@@ -204,9 +278,12 @@ class ReconciliationRepository:
         page_size: int = 100,
         from_date: str | None = None,
         to_date: str | None = None,
+        settlement_ids: Collection[str] | None = None,
     ) -> tuple[Sequence[ReconciliationLog], int]:
         """Queries active (non-superseded) logs with filters, search, and pagination."""
-        base_query = self._filtered_logs(batch_id, status_filter, search, from_date=from_date, to_date=to_date)
+        base_query = self._filtered_logs(
+            batch_id, status_filter, search, from_date=from_date, to_date=to_date, settlement_ids=settlement_ids
+        )
 
         # Count query
         count_stmt = select(func.count()).select_from(base_query.subquery())
@@ -221,6 +298,33 @@ class ReconciliationRepository:
         result = await self.session.execute(query)
         return result.scalars().all(), total_count
 
+    async def get_active_logs_cursor(
+        self,
+        batch_id: str = "default",
+        page_size: int = 1000,
+        cursor: tuple[datetime, str] | None = None,
+    ) -> tuple[Sequence[ReconciliationLog], tuple[datetime, str] | None]:
+        """Keyset-paginates active logs without OFFSET or repeated COUNT(*) queries."""
+        if page_size < 1:
+            raise ValueError("page_size must be positive")
+        base_query = self._filtered_logs(batch_id, status_filter=None, search=None)
+        if cursor is not None:
+            last_date, last_id = cursor
+            base_query = base_query.where(
+                or_(
+                    BankTransaction.date < last_date,
+                    and_(BankTransaction.date == last_date, ReconciliationLog.id < last_id),
+                )
+            )
+        query = base_query.order_by(BankTransaction.date.desc(), ReconciliationLog.id.desc()).limit(page_size + 1)
+        result = await self.session.execute(query)
+        rows = list(result.scalars().all())
+        if len(rows) > page_size:
+            page_rows = rows[:page_size]
+            tail = page_rows[-1]
+            return page_rows, (tail.bank_transaction.date, tail.id)
+        return rows, None
+
     def _filtered_logs(
         self,
         batch_id,
@@ -230,6 +334,7 @@ class ReconciliationRepository:
         settlement_id="",
         from_date=None,
         to_date=None,
+        settlement_ids: Collection[str] | None = None,
     ):
         base_query = (
             select(ReconciliationLog)
@@ -262,6 +367,9 @@ class ReconciliationRepository:
             base_query = base_query.where(ReconciliationLog.diagnostic_type == diagnostic)
         if settlement_id:
             base_query = base_query.where(ReconciliationLog.rzp_settlement_id == settlement_id)
+        if settlement_ids is not None:
+            # Rows linked to any of these settlements (a waterfall card); an empty set matches nothing.
+            base_query = base_query.where(ReconciliationLog.rzp_settlement_id.in_(sorted(settlement_ids)))
         if from_date and from_date.strip():
             try:
                 ist = ZoneInfo("Asia/Kolkata")
@@ -296,6 +404,8 @@ class ReconciliationRepository:
         settlement_id="",
         from_date=None,
         to_date=None,
+        waterfall_stage="",
+        stage_settlement_ids: Collection[str] | None = None,
     ):
         columns = {
             "date": BankTransaction.date,
@@ -308,7 +418,9 @@ class ReconciliationRepository:
             raise ValueError("Invalid pagination sort, direction or limit")
         if cursor and anchor_id:
             raise ValueError("Use either cursor or anchor_id, not both")
-        base = self._filtered_logs(batch_id, status_filter, search, diagnostic, settlement_id, from_date, to_date)
+        base = self._filtered_logs(
+            batch_id, status_filter, search, diagnostic, settlement_id, from_date, to_date, stage_settlement_ids
+        )
         scope = query_scope(
             batch_id,
             status_filter.upper(),
@@ -319,6 +431,7 @@ class ReconciliationRepository:
             settlement_id,
             from_date or "",
             to_date or "",
+            waterfall_stage,
         )
         column = columns[sort]
         position = decode_cursor(cursor, scope, sort) if cursor else None

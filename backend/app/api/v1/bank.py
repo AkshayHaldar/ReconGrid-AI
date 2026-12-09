@@ -13,7 +13,7 @@ from app.utils.pdf_parser import BANK_PASSWORD_FORMATS
 
 router = APIRouter(prefix="/bank", tags=["Bank Transactions"])
 
-ALLOWED_EXTENSIONS = (".csv", ".pdf", ".xls", ".xlsx")
+ALLOWED_EXTENSIONS = (".csv", ".pdf")
 _SIZE_CHECK_CHUNK_BYTES = 1024 * 1024
 
 

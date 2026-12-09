@@ -142,9 +142,9 @@ Bank Statements (CSV / PDF)             Razorpay Gateway (API / Webhooks)
 Users can ask questions like:
 > *"Why did order #4521 settle with a ₹23.60 difference?"*
 
-- The backend fetches the pre-computed audit record from PostgreSQL/SQLite.
-- An LLM (via NVIDIA NIM / LLaMA 3.3 70B) generates a plain-English explanation.
-- An anti-hallucination regex guardrail checks all numbers in the LLM response against the DB record. If any number was invented, the LLM response is discarded and replaced with raw database facts.
+- **Deterministic Context & Bounded Memory:** Follow-up questions anchor to the active `context_record_id` (or scan prior turns for UTR/Settlement IDs) and fetch live pre-computed audit records from PostgreSQL/SQLite. Only the last 6 conversation turns (`history[-6:]`) are sent to the LLM for phrasing continuity—financial facts are never retrieved from chat memory.
+- **Anti-Hallucination Guardrail:** `app/services/guardrail.py` checks every number in the LLM response against the database record. If any number is invented or altered, the LLM response is discarded and replaced with deterministic database facts.
+- **Append-Only Audit Trail:** Every query, raw LLM output, final answer, and guardrail status is persisted to `qa_interaction_logs` (`GET /api/v1/qa/history`) for compliance auditing.
 
 ---
 
@@ -220,6 +220,8 @@ uvicorn app.main:app --reload --port 8000
 
 > **Database Note:** By default, `.env` runs on SQLite (`sqlite+aiosqlite:///./recongrid.db`) with zero setup. If you prefer PostgreSQL, set `DATABASE_URL=postgresql+asyncpg://recongrid:recongrid@localhost:5432/recongrid` and run `alembic upgrade head`.
 
+> **Webhook worker:** Razorpay webhooks are reconciled by the API right after they are acknowledged. To also recover events a crash or restart left `QUEUED`, run `python -m app.worker` from `backend/` in another terminal. See `backend/README.md` (Outbox worker and crash recovery).
+
 Your interactive Swagger documentation will be live at: **[http://localhost:8000/docs](http://localhost:8000/docs)**.
 
 ---
@@ -266,6 +268,7 @@ docker compose up --build -d
 - **FastAPI OpenAPI Docs:** [http://localhost:8000/docs](http://localhost:8000/docs)
 - **PostgreSQL:** Port `5432` (credentials: `recongrid`/`recongrid`)
 - **Redis:** Port `6379`
+- **Webhook worker:** the `worker` service runs `python -m app.worker` from the backend image (no port). Compose sets `WEBHOOK_INLINE_RECONCILE=false`, so the API only enqueues webhook events and the worker reconciles them.
 
 ---
 
@@ -376,13 +379,14 @@ All routes are under `/api/v1`:
 | `GET` | `/webhooks/health` | Gateway pulse: `live`, `idle` (nothing in 24h) or `warning` (latest delivery rejected) |
 | `GET` | `/reconciliation/{batch_id}/status` | Summary metrics (match rate, ₹ reconciled) |
 | `GET` | `/reconciliation/{batch_id}/scorecard` | Audit scorecard with separate Tier 0/1/1.5/2/3 breakdown |
-| `GET` | `/reconciliation/{batch_id}/records` | Paginated records filtered by status or diagnostic code |
+| `GET` | `/reconciliation/{batch_id}/waterfall` | Full-batch fee, GST, TDS and refund waterfall against net bank inflow |
+| `GET` | `/reconciliation/{batch_id}/records` | Paginated records filtered by status, diagnostic code or fee waterfall card (`waterfall_stage`) |
 | `POST` | `/reconciliation/records/{id}/approve` | Approve a suggested match |
 | `POST` | `/reconciliation/records/{id}/deny` | Move suggested match to unresolved exception |
 | `POST` | `/reconciliation/records/{id}/resolve-conflict` | Assign settlement and displace competing rows |
 | `GET` | `/reconciliation/{batch_id}/export` | Export audit ledger as CSV |
 | `POST` | `/qa/ask` | Ask question to the Settlement Q&A Agent |
-| `GET` | `/qa/history` | View Q&A query history |
+| `GET` | `/qa/history` | View append-only Q&A audit log |
 | `POST` | `/demo/seed` | Seed test batch |
 | `POST` | `/demo/reset` | Clear test records |
 
@@ -439,7 +443,7 @@ ReconGrid-AI/
 │   └── Dockerfile          # Frontend container image definition
 ├── docs/                   # Deep dives on architecture, system design, Razorpay setup
 ├── sample_data/            # Sample statement fixtures (HDFC, ICICI, SBI)
-└── docker-compose.yml      # PostgreSQL 15, Redis 7, Backend & Frontend services
+└── docker-compose.yml      # PostgreSQL 15, Redis 7, Backend, webhook Worker & Frontend services
 ```
 
 ---

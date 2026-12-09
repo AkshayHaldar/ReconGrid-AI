@@ -31,17 +31,17 @@ async def test_upload_with_disallowed_extension_is_rejected():
     resp = await _post("statement.exe", b"MZ")
 
     assert resp.status_code == 415
-    assert ".csv, .pdf, .xls, .xlsx" in resp.text
+    assert ".csv, .pdf" in resp.text
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filename", ["a.csv", "a.PDF", "march.2026.xls", "a.xlsx"])
+@pytest.mark.parametrize("filename", ["a.csv", "a.PDF", "march.2026.csv"])
 async def test_allowed_extensions_pass_at_exactly_the_limit(filename: str):
     await validate_statement_upload(UploadFile(filename=filename, file=io.BytesIO(), size=LIMIT_BYTES))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filename", ["", "csv", "statement.txt", "statement.csv.zip"])
+@pytest.mark.parametrize("filename", ["", "csv", "statement.txt", "statement.csv.zip", "a.xls", "a.xlsx"])
 async def test_other_names_are_rejected(filename: str):
     with pytest.raises(HTTPException) as err:
         await validate_statement_upload(UploadFile(filename=filename, file=io.BytesIO(), size=1))
