@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import async_session_factory, get_db
-from app.core.locks import lock_batch
+from app.core.locks import lock_batch, lock_ledger_freeze
 from app.core.logging import logger
 from app.core.security import razorpay_webhook_guard
 from app.models.razorpay_settlement import RazorpayRefund
@@ -24,6 +24,7 @@ from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.common import ApiResponse
 from app.schemas.razorpay import RazorpayRefundPayload
 from app.schemas.webhook import WebhookAckResponse, WebhookEventItem, WebhookHealth
+from app.services.batch_lock import BatchLockedError
 from app.services.reconciliation import ReconciliationEngine
 from app.utils.money import paise_to_rupees
 
@@ -135,6 +136,9 @@ async def reconcile_webhook_event(event_id: str) -> bool:
     async with async_session_factory() as db:
         try:
             # Serialize snapshots of the batch across API and worker processes, not just coroutines.
+            # The freeze lock always comes first: sign-off takes it before any batch lock, so taking it
+            # later (inside the settlement upsert) could deadlock against a sign-off.
+            await lock_ledger_freeze(db)
             await lock_batch(db, WEBHOOK_BATCH_ID)
             event = await db.scalar(
                 select(ProcessedWebhookEvent)
@@ -176,19 +180,21 @@ async def reconcile_webhook_event(event_id: str) -> bool:
                 tax_inr = paise_to_rupees(setl_data.get("tax", 0))
                 created_ts = setl_data.get("created_at")
                 dt = datetime.fromtimestamp(created_ts, UTC) if created_ts else datetime.now(UTC)
-                await settlement_repo.upsert_settlement({
-                    "settlement_id": setl_data.get("id")
-                    or f"setl_{hashlib.sha256(event_id.encode()).hexdigest()[:59]}",
-                    "amount": amount_inr,
-                    "gross_amount": amount_inr + fees_inr + tax_inr,
-                    "fees": fees_inr,
-                    "tax": tax_inr,
-                    "utr": setl_data.get("utr"),
-                    "status": setl_data.get("status", "processed"),
-                    "settlement_created_at": dt,
-                    "raw_payload": setl_data,
-                    "is_test_mode": True,
-                })
+                await settlement_repo.upsert_settlement(
+                    {
+                        "settlement_id": setl_data.get("id")
+                        or f"setl_{hashlib.sha256(event_id.encode()).hexdigest()[:59]}",
+                        "amount": amount_inr,
+                        "gross_amount": amount_inr + fees_inr + tax_inr,
+                        "fees": fees_inr,
+                        "tax": tax_inr,
+                        "utr": setl_data.get("utr"),
+                        "status": setl_data.get("status", "processed"),
+                        "settlement_created_at": dt,
+                        "raw_payload": setl_data,
+                        "is_test_mode": True,
+                    }
+                )
 
             # Trigger immediate reconciliation
             bank_repo = BankRepository(db)
@@ -198,8 +204,13 @@ async def reconcile_webhook_event(event_id: str) -> bool:
             all_setls = await settlement_repo.get_all()
             for batch_id in batch_ids:
                 bank_txs = await bank_repo.get_all_by_batch(batch_id)
-                if bank_txs:
+                if not bank_txs:
+                    continue
+                try:
                     await engine.reconcile_batch(bank_txs, all_setls, batch_id=batch_id)
+                except BatchLockedError:
+                    # The settlement or refund is stored, but a signed-off period is never re-matched.
+                    logger.warning("webhook_reconciliation_skipped_batch_locked", event_id=event_id, batch_id=batch_id)
             event.processing_status = "PROCESSED"
             await db.commit()
             return True

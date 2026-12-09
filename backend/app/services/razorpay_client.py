@@ -8,10 +8,17 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
-from tenacity import retry, retry_if_exception, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import (
+    AsyncRetrying,
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+    wait_exponential_jitter,
+)
 
 from app.core.config import settings
-from app.core.locks import lock_batch
+from app.core.locks import lock_batch, lock_ledger_freeze
 from app.core.logging import logger
 from app.core.security import resolve_secret
 from app.models.razorpay_settlement import RazorpaySettlement
@@ -19,6 +26,7 @@ from app.repositories.bank_repo import BankRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.razorpay import RazorpayRefundPayload, RazorpaySyncResponse
+from app.services.batch_lock import BatchLockedError
 from app.services.reconciliation import ReconciliationEngine
 from app.utils.money import paise_to_rupees
 
@@ -26,9 +34,50 @@ from app.utils.money import paise_to_rupees
 class RazorpayFetchError(Exception):
     """Base exception for Razorpay fetch errors."""
 
+    def __init__(
+        self,
+        message: str = "Razorpay API request failed.",
+        *,
+        status_code: int | None = None,
+        code: str = "RAZORPAY_FETCH_ERROR",
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.code = code
 
-class RazorpayFetchExhausted(Exception):
-    """Raised when maximum retries are exceeded."""
+
+class RazorpayFetchExhausted(RazorpayFetchError):
+    """Raised when retryable Razorpay errors exhaust maximum retry attempts."""
+
+    def __init__(
+        self,
+        message: str = "Razorpay API retries exhausted.",
+        *,
+        status_code: int | None = None,
+        code: str = "RAZORPAY_FETCH_EXHAUSTED",
+    ) -> None:
+        super().__init__(message, status_code=status_code, code=code)
+
+
+def _is_retryable_razorpay_error(exc: BaseException) -> bool:
+    """Retry only transient network failures, 429 rate limits, and 5xx server responses."""
+    if isinstance(exc, httpx.RequestError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        status_code = exc.response.status_code
+        return status_code == 429 or status_code >= 500
+    return False
+
+
+def _client_error_code(status_code: int) -> str:
+    if status_code == 400:
+        return "RAZORPAY_BAD_REQUEST"
+    if status_code == 401:
+        return "RAZORPAY_UNAUTHORIZED"
+    if status_code == 403:
+        return "RAZORPAY_FORBIDDEN"
+    return "RAZORPAY_CLIENT_ERROR"
 
 
 def _is_transient_refund_fetch_error(error: BaseException) -> bool:
@@ -53,30 +102,105 @@ class RazorpayClient:
         self.engine = ReconciliationEngine(self.recon_repo)
         self.base_url = "https://api.razorpay.com/v1"
 
-    @retry(
-        reraise=True,
-        stop=stop_after_attempt(5),
-        wait=wait_exponential(multiplier=1, min=1, max=10),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError)),
-    )
     async def _fetch_settlements_page(
         self,
         client: httpx.AsyncClient,
         count: int = 100,
         skip: int = 0,
     ) -> dict[str, Any]:
-        """Fetches a single page of settlements with retry backoff."""
-        resp = await client.get(
-            f"{self.base_url}/settlements",
-            params={"count": count, "skip": skip},
-            auth=(settings.RAZORPAY_KEY_ID, resolve_secret(settings.RAZORPAY_KEY_SECRET)),
-            timeout=10.0,
-        )
-        if resp.status_code == 429:
-            logger.warning("razorpay_rate_limited_retrying", skip=skip)
-            resp.raise_for_status()
-        resp.raise_for_status()
-        return resp.json()
+        """Fetches a single page of settlements with retry backoff on transient errors only."""
+        max_attempts = max(1, settings.RAZORPAY_FETCH_MAX_RETRIES)
+        try:
+            async for attempt in AsyncRetrying(
+                reraise=True,
+                stop=stop_after_attempt(max_attempts),
+                wait=wait_exponential_jitter(initial=1, max=10, jitter=1),
+                retry=retry_if_exception(_is_retryable_razorpay_error),
+            ):
+                with attempt:
+                    resp = await client.get(
+                        f"{self.base_url}/settlements",
+                        params={"count": count, "skip": skip},
+                        auth=(settings.RAZORPAY_KEY_ID, resolve_secret(settings.RAZORPAY_KEY_SECRET)),
+                        timeout=10.0,
+                    )
+                    if resp.status_code == 429:
+                        logger.warning(
+                            "razorpay_rate_limited_retrying",
+                            skip=skip,
+                            attempt=attempt.retry_state.attempt_number,
+                        )
+                    resp.raise_for_status()
+                    try:
+                        payload = resp.json()
+                    except ValueError as exc:
+                        logger.error(
+                            "razorpay_fetch_invalid_json",
+                            status_code=resp.status_code,
+                            skip=skip,
+                            error=str(exc),
+                        )
+                        raise RazorpayFetchError(
+                            "Invalid JSON response from Razorpay.",
+                            status_code=502,
+                            code="RAZORPAY_INVALID_RESPONSE",
+                        ) from exc
+
+                    items = payload.get("items") if isinstance(payload, dict) else None
+                    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                        logger.error(
+                            "razorpay_fetch_invalid_payload",
+                            status_code=resp.status_code,
+                            skip=skip,
+                        )
+                        raise RazorpayFetchError(
+                            "Invalid settlements response from Razorpay: missing or malformed 'items' list.",
+                            status_code=502,
+                            code="RAZORPAY_INVALID_RESPONSE",
+                        )
+                    return payload
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            if _is_retryable_razorpay_error(exc):
+                logger.error(
+                    "razorpay_fetch_retries_exhausted",
+                    status_code=status_code,
+                    attempts=max_attempts,
+                    skip=skip,
+                    error=str(exc),
+                )
+                error_code = "RAZORPAY_API_RATE_LIMIT" if status_code == 429 else "RAZORPAY_FETCH_EXHAUSTED"
+                raise RazorpayFetchExhausted(
+                    f"Razorpay API failed after {max_attempts} attempts (HTTP {status_code}).",
+                    status_code=status_code,
+                    code=error_code,
+                ) from exc
+
+            logger.error(
+                "razorpay_fetch_client_error",
+                status_code=status_code,
+                skip=skip,
+                error=str(exc),
+            )
+            raise RazorpayFetchError(
+                f"Razorpay API rejected request with HTTP {status_code}. Check Razorpay API credentials and parameters.",
+                status_code=status_code,
+                code=_client_error_code(status_code),
+            ) from exc
+        except httpx.RequestError as exc:
+            logger.error(
+                "razorpay_fetch_network_exhausted",
+                attempts=max_attempts,
+                skip=skip,
+                error=str(exc),
+            )
+            raise RazorpayFetchExhausted(
+                f"Razorpay API unreachable after {max_attempts} attempts: {exc}",
+                status_code=502,
+                code="RAZORPAY_NETWORK_ERROR",
+            ) from exc
+
+        raise RazorpayFetchError("Unexpected empty retry outcome from Razorpay client.")
 
     @retry(
         reraise=True,
@@ -85,7 +209,12 @@ class RazorpayClient:
         retry=retry_if_exception(_is_transient_refund_fetch_error),
     )
     async def _fetch_refunds_page(
-        self, client: httpx.AsyncClient, count: int, skip: int, *, settlement_month: date | None = None,
+        self,
+        client: httpx.AsyncClient,
+        count: int,
+        skip: int,
+        *,
+        settlement_month: date | None = None,
     ) -> list[dict[str, Any]]:
         endpoint = "refunds"
         params = {"count": count, "skip": skip}
@@ -129,29 +258,61 @@ class RazorpayClient:
         return records
 
     async def sync_refunds(
-        self, count_limit: int = 100, *, settlements: Sequence[RazorpaySettlement] | None = None,
+        self,
+        count_limit: int = 100,
+        *,
+        settlements: Sequence[RazorpaySettlement] | None = None,
     ) -> int:
         if not settings.RAZORPAY_KEY_ID or settings.RAZORPAY_KEY_ID.startswith("rzp_test_sample"):
             return 0
         refunds = await self.fetch_refunds(count_limit)
+
+        # Every provider call happens before the first write: writing takes the ledger freeze lock until
+        # commit, and a sign-off must not wait behind HTTP retries.
+        links: dict[str, str] = {}
+        oldest_unlinked = await self._oldest_unlinked_after_sync(refunds)
+        if oldest_unlinked is not None:
+            all_settlements = settlements if settlements is not None else await self.settlement_repo.get_all()
+            try:
+                links = await self._fetch_refund_links(all_settlements, _razorpay_month(oldest_unlinked))
+            except Exception:
+                await self._store_refunds(refunds)  # keep what was fetched even if the report call fails
+                raise
+
+        await self._store_refunds(refunds)
+        for refund_id, settlement_id in links.items():
+            await self.settlement_repo.link_refund(refund_id, settlement_id)
+        return len(refunds)
+
+    async def _store_refunds(self, refunds: list[dict[str, Any]]) -> None:
         for refund in refunds:
             await self.settlement_repo.upsert_refund(refund)
 
-        oldest_unlinked = await self.settlement_repo.oldest_unlinked_processed_refund()
-        if oldest_unlinked is not None:
-            all_settlements = settlements if settlements is not None else await self.settlement_repo.get_all()
-            await self._link_reported_refunds(all_settlements, _razorpay_month(oldest_unlinked))
-        return len(refunds)
+    async def _oldest_unlinked_after_sync(self, refunds: list[dict[str, Any]]) -> datetime | None:
+        """Oldest processed refund that will still have no payout once the fetched ones are stored."""
+        linked = await self.settlement_repo.get_linked_refund_ids([refund["refund_id"] for refund in refunds])
+        candidates = [
+            refund["processed_at"]
+            for refund in refunds
+            if refund["status"] == "processed" and refund["refund_id"] not in linked
+        ]
+        stored = await self.settlement_repo.oldest_unlinked_processed_refund()
+        if stored is not None:
+            # SQLite returns stored UTC times without an offset.
+            candidates.append(stored if stored.tzinfo is not None else stored.replace(tzinfo=UTC))
+        return min(candidates, default=None)
 
-    async def _link_reported_refunds(self, settlements: Sequence[RazorpaySettlement], start_month: date) -> None:
+    async def _fetch_refund_links(self, settlements: Sequence[RazorpaySettlement], start_month: date) -> dict[str, str]:
+        """Refund id to payout id, as attested by the settlement report. Reads from Razorpay only."""
         # Only the settlement report attests which payout absorbed a refund.
         known_payouts = {
             item.settlement_id: _razorpay_month(item.settlement_created_at)
-            for item in settlements if item.is_test_mode == settings.IS_TEST_MODE
+            for item in settlements
+            if item.is_test_mode == settings.IS_TEST_MODE
         }
         months = {month for month in known_payouts.values() if month >= start_month}
         if not months:
-            return
+            return {}
         links: dict[str, set[str]] = {}
         async with httpx.AsyncClient() as client:
             for month in sorted(months):
@@ -162,8 +323,10 @@ class RazorpayClient:
                         refund_id = row.get("entity_id")
                         settlement_id = row.get("settlement_id")
                         if (
-                            row.get("type") == "refund" and row.get("settled") is True
-                            and row.get("currency") == "INR" and isinstance(refund_id, str)
+                            row.get("type") == "refund"
+                            and row.get("settled") is True
+                            and row.get("currency") == "INR"
+                            and isinstance(refund_id, str)
                             and isinstance(settlement_id, str)
                         ):
                             links.setdefault(refund_id, set()).add(settlement_id)
@@ -171,11 +334,13 @@ class RazorpayClient:
                         break
                     offset += len(page)
 
-        for refund_id, settlement_ids in links.items():
-            if len(settlement_ids) == 1:
-                settlement_id = next(iter(settlement_ids))
-                if settlement_id in known_payouts:
-                    await self.settlement_repo.link_refund(refund_id, settlement_id)
+        return {
+            refund_id: settlement_id
+            for refund_id, settlement_ids in links.items()
+            if len(settlement_ids) == 1
+            for settlement_id in settlement_ids
+            if settlement_id in known_payouts
+        }
 
     async def sync_settlements(
         self,
@@ -188,33 +353,29 @@ class RazorpayClient:
         total_fetched = 0
         settlement_records: list[dict] = []
 
-        # If dummy keys or test mode without live credentials, handle gracefully or fetch from API
+        # If dummy keys or test mode without live credentials, skip external API call and reconcile DB records
         if settings.RAZORPAY_KEY_ID and not settings.RAZORPAY_KEY_ID.startswith("rzp_test_sample"):
-            try:
-                async with httpx.AsyncClient() as client:
-                    skip = 0
-                    page_size = min(count_limit, 100)
-                    while True:
-                        data = await self._fetch_settlements_page(client, count=page_size, skip=skip)
-                        items = data.get("items", [])
-                        if not items:
-                            break
+            async with httpx.AsyncClient() as client:
+                skip = 0
+                page_size = min(count_limit, 100)
+                while True:
+                    data = await self._fetch_settlements_page(client, count=page_size, skip=skip)
+                    items = data.get("items", [])
+                    if not items:
+                        break
 
-                        for item in items:
-                            total_fetched += 1
-                            amount_inr = paise_to_rupees(item.get("amount", 0))
-                            fees_inr = paise_to_rupees(item.get("fees", 0))
-                            tax_inr = paise_to_rupees(item.get("tax", 0))
-                            gross_inr = amount_inr + fees_inr + tax_inr
+                    for item in items:
+                        total_fetched += 1
+                        amount_inr = paise_to_rupees(item.get("amount", 0))
+                        fees_inr = paise_to_rupees(item.get("fees", 0))
+                        tax_inr = paise_to_rupees(item.get("tax", 0))
+                        gross_inr = amount_inr + fees_inr + tax_inr
 
-                            created_ts = item.get("created_at")
-                            dt = (
-                                datetime.fromtimestamp(created_ts, UTC)
-                                if created_ts
-                                else datetime.now(UTC)
-                            )
+                        created_ts = item.get("created_at")
+                        dt = datetime.fromtimestamp(created_ts, UTC) if created_ts else datetime.now(UTC)
 
-                            settlement_records.append({
+                        settlement_records.append(
+                            {
                                 "settlement_id": item.get("id"),
                                 "amount": amount_inr,
                                 "gross_amount": gross_inr,
@@ -225,15 +386,16 @@ class RazorpayClient:
                                 "settlement_created_at": dt,
                                 "raw_payload": item,
                                 "is_test_mode": settings.IS_TEST_MODE,
-                            })
+                            }
+                        )
 
-                        if len(items) < page_size or total_fetched >= count_limit:
-                            break
-                        skip += len(items)
-            except Exception as ex:
-                logger.error("razorpay_fetch_failed_using_cached_or_test", error=str(ex))
+                    if len(items) < page_size or total_fetched >= count_limit:
+                        break
+                    skip += len(items)
 
         # The settlement fetch is done; serialize the upserts with other writers of the batch.
+        # Freeze lock before batch lock, the same order as sign-off, so the two cannot deadlock.
+        await lock_ledger_freeze(self.session)
         await lock_batch(self.session, batch_id)
 
         # Save to database
@@ -241,7 +403,7 @@ class RazorpayClient:
             setl, created = await self.settlement_repo.upsert_settlement(s_data)
             if created:
                 newly_inserted += 1
-            else:
+            elif created is not None:
                 updated_count += 1
 
         # sync_refunds calls Razorpay with retries, so commit first and do not hold the lock while it waits.
@@ -261,12 +423,16 @@ class RazorpayClient:
         bank_txs = await self.bank_repo.get_all_by_batch(batch_id)
         reconciliation_triggered = False
         if bank_txs and all_settlements:
-            await self.engine.reconcile_batch(
-                bank_transactions=bank_txs,
-                settlements=all_settlements,
-                batch_id=batch_id,
-            )
-            reconciliation_triggered = True
+            try:
+                await self.engine.reconcile_batch(
+                    bank_transactions=bank_txs,
+                    settlements=all_settlements,
+                    batch_id=batch_id,
+                )
+                reconciliation_triggered = True
+            except BatchLockedError:
+                # Settlements are stored, but a signed-off period is never re-matched.
+                logger.warning("razorpay_sync_reconciliation_skipped_batch_locked", batch_id=batch_id)
 
         return RazorpaySyncResponse(
             fetched_count=total_fetched,

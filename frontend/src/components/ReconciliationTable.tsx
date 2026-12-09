@@ -18,6 +18,7 @@ import {
   Code2,
   Percent,
   Layers,
+  Lock,
 } from "lucide-react";
 import { ReconciliationRecordItem } from "@/lib/types";
 import { formatDate, formatINR } from "@/lib/formatters";
@@ -26,13 +27,15 @@ import { LedgerSort } from "@/lib/api";
 
 interface ReconciliationTableProps {
   records: ReconciliationRecordItem[];
-  highlightedRecordId: string | null;
   /** Ask the table to scroll a record into view; bump `nonce` to repeat a jump. */
   scrollRequest?: { id: string; nonce: number } | null;
+  onScrollConsumed?: (nonce: number) => void;
   onApprove: (recordId: string) => void;
   onDeny: (recordId: string) => void;
   onOpenConflict: (record: ReconciliationRecordItem) => void;
   onOpenException: (record: ReconciliationRecordItem) => void;
+  /** The period is signed off: approve / deny / resolve are disabled and show a padlock. */
+  isLocked?: boolean;
   loading: boolean;
   totalCount?: number | null;
   hasMore?: boolean;
@@ -67,10 +70,14 @@ const measureRow = (
   return instance.measurementsCache[index]?.size ?? ROW_HEIGHT;
 };
 
+const LOCKED_TITLE = "Period is locked and signed off (read-only)";
+
 interface LedgerRowProps {
   r: ReconciliationRecordItem;
   index: number;
   isHighlighted: boolean;
+  highlightNonce?: number;
+  onRowMount: (id: string, node: HTMLTableRowElement | null) => void;
   isExpanded: boolean;
   copiedKey: string | null;
   measureRef: (node: Element | null) => void;
@@ -80,6 +87,7 @@ interface LedgerRowProps {
   onDeny: (recordId: string) => void;
   onOpenConflict: (record: ReconciliationRecordItem) => void;
   onOpenException: (record: ReconciliationRecordItem) => void;
+  isLocked: boolean;
 }
 
 // Memoized so a scroll tick (which re-renders the table) only touches rows
@@ -88,6 +96,8 @@ const LedgerRow = React.memo(function LedgerRow({
   r,
   index,
   isHighlighted,
+  highlightNonce,
+  onRowMount,
   isExpanded,
   copiedKey,
   measureRef,
@@ -97,10 +107,12 @@ const LedgerRow = React.memo(function LedgerRow({
   onDeny,
   onOpenConflict,
   onOpenException,
+  isLocked,
 }: LedgerRowProps) {
   const isDebit = r.bank_direction === "DEBIT";
   const deltaNum = parseFloat(r.delta_amount || "0");
   const hasNonZeroDelta = deltaNum > 0;
+  const rowRef = useCallback((node: HTMLTableRowElement | null) => onRowMount(r.id, node), [onRowMount, r.id]);
 
   return (
         <tbody
@@ -109,6 +121,8 @@ const LedgerRow = React.memo(function LedgerRow({
           className="font-sans"
         >
           <tr
+            key={highlightNonce}
+            ref={rowRef}
             id={`record-${r.id}`}
             aria-rowindex={index + 2}
             onClick={() => onToggle(r.id)}
@@ -263,17 +277,21 @@ const LedgerRow = React.memo(function LedgerRow({
                 <div className="inline-flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                   <button
                     onClick={() => onApprove(r.id)}
-                    className="p-1.5 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-800/80 text-emerald-300 rounded-md transition shadow-xs cursor-pointer"
-                    title="Approve Settlement Match"
+                    disabled={isLocked}
+                    className="p-1.5 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-800/80 text-emerald-300 rounded-md transition shadow-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-950/80"
+                    title={isLocked ? LOCKED_TITLE : "Approve Settlement Match"}
+                    aria-label={isLocked ? LOCKED_TITLE : "Approve Settlement Match"}
                   >
-                    <Check className="w-3.5 h-3.5" />
+                    {isLocked ? <Lock className="w-3.5 h-3.5" /> : <Check className="w-3.5 h-3.5" />}
                   </button>
                   <button
                     onClick={() => onDeny(r.id)}
-                    className="p-1.5 bg-rose-950/80 hover:bg-rose-900 border border-rose-800/80 text-rose-300 rounded-md transition shadow-xs cursor-pointer"
-                    title="Deny / Mark Exception"
+                    disabled={isLocked}
+                    className="p-1.5 bg-rose-950/80 hover:bg-rose-900 border border-rose-800/80 text-rose-300 rounded-md transition shadow-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-rose-950/80"
+                    title={isLocked ? LOCKED_TITLE : "Deny / Mark Exception"}
+                    aria-label={isLocked ? LOCKED_TITLE : "Deny / Mark Exception"}
                   >
-                    <X className="w-3.5 h-3.5" />
+                    {isLocked ? <Lock className="w-3.5 h-3.5" /> : <X className="w-3.5 h-3.5" />}
                   </button>
                 </div>
               )}
@@ -284,9 +302,11 @@ const LedgerRow = React.memo(function LedgerRow({
                     e.stopPropagation();
                     onOpenConflict(r);
                   }}
-                  className="px-2.5 py-1 bg-amber-950/80 hover:bg-amber-900 border border-amber-800/80 text-amber-300 rounded-md text-[10px] font-mono transition flex items-center gap-1 ml-auto shadow-xs cursor-pointer"
+                  disabled={isLocked}
+                  title={isLocked ? LOCKED_TITLE : undefined}
+                  className="px-2.5 py-1 bg-amber-950/80 hover:bg-amber-900 border border-amber-800/80 text-amber-300 rounded-md text-[10px] font-mono transition flex items-center gap-1 ml-auto shadow-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-amber-950/80"
                 >
-                  <Split className="w-3 h-3" />
+                  {isLocked ? <Lock className="w-3 h-3" /> : <Split className="w-3 h-3" />}
                   Resolve
                 </button>
               )}
@@ -377,7 +397,9 @@ const LedgerRow = React.memo(function LedgerRow({
                             e.stopPropagation();
                             onOpenConflict(r);
                           }}
-                          className="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded text-xs font-sans font-semibold transition cursor-pointer"
+                          disabled={isLocked}
+                          title={isLocked ? LOCKED_TITLE : undefined}
+                          className="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded text-xs font-sans font-semibold transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           Open Conflict Resolver
                         </button>
@@ -405,12 +427,13 @@ const LedgerRow = React.memo(function LedgerRow({
 
 export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
   records,
-  highlightedRecordId,
   scrollRequest,
+  onScrollConsumed,
   onApprove,
   onDeny,
   onOpenConflict,
   onOpenException,
+  isLocked = false,
   loading,
   totalCount, hasMore = false, loadingMore = false, error,
   onLoadMore, onRetry, serverSort, onSortChange,
@@ -420,7 +443,25 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
   const [sortField, setSortField] = useState<SortField>("date");
   const [sortOrder, setSortOrder] = useState<SortOrder>("desc");
   const scrollRef = useRef<HTMLDivElement>(null);
-  const pendingScroll = useRef<number | null>(null);
+  const pendingScroll = useRef<{ id: string; nonce: number; positioned: boolean } | null>(null);
+  const lastScrollNonce = useRef<number | null>(null);
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [activeHighlight, setActiveHighlight] = useState<{ id: string; nonce: number } | null>(null);
+
+  const onRowMount = useCallback((id: string, node: HTMLTableRowElement | null) => {
+    const pending = pendingScroll.current;
+    if (!node || !pending || pending.id !== id || !pending.positioned || pending.nonce !== scrollRequest?.nonce) return;
+    pendingScroll.current = null;
+    onScrollConsumed?.(pending.nonce);
+    node.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (highlightTimer.current) clearTimeout(highlightTimer.current);
+    setActiveHighlight({ id, nonce: pending.nonce });
+    highlightTimer.current = setTimeout(() => setActiveHighlight(null), 2500);
+  }, [onScrollConsumed, scrollRequest]);
+
+  useEffect(() => () => {
+    if (highlightTimer.current) clearTimeout(highlightTimer.current);
+  }, []);
 
   const handleCopy = useCallback((text: string, id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -487,23 +528,23 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
   // Jump to a record (e.g. from an Audit Assistant citation). The row may not be
   // mounted, so scroll by index; wait until the record is in the current list.
   useEffect(() => {
-    if (scrollRequest) pendingScroll.current = scrollRequest.nonce;
+    if (scrollRequest && scrollRequest.nonce !== lastScrollNonce.current) {
+      lastScrollNonce.current = scrollRequest.nonce;
+      pendingScroll.current = { ...scrollRequest, positioned: false };
+      if (highlightTimer.current) clearTimeout(highlightTimer.current);
+      setActiveHighlight(null);
+    }
   }, [scrollRequest]);
 
   useEffect(() => {
-    if (!scrollRequest || pendingScroll.current !== scrollRequest.nonce) return;
-    const index = sortedRecords.findIndex((r) => r.id === scrollRequest.id);
+    const pending = pendingScroll.current;
+    if (!pending || pending.positioned) return;
+    const index = sortedRecords.findIndex((r) => r.id === pending.id);
     if (index < 0) return;
-    pendingScroll.current = null;
+    pending.positioned = true;
     virtualizer.scrollToIndex(index, { align: "center" });
-    // Once the row is mounted, also bring the ledger itself into view on the page.
-    const timer = setTimeout(() => {
-      document
-        .getElementById(`record-${scrollRequest.id}`)
-        ?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 80);
-    return () => clearTimeout(timer);
-  }, [scrollRequest, sortedRecords, virtualizer]);
+    onRowMount(pending.id, document.getElementById(`record-${pending.id}`) as HTMLTableRowElement | null);
+  }, [scrollRequest, sortedRecords, virtualizer, onRowMount]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const lastVisibleIndex = virtualItems[virtualItems.length - 1]?.index ?? -1;
@@ -630,7 +671,9 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
                   key={r.id}
                   r={r}
                   index={vi.index}
-                  isHighlighted={highlightedRecordId === r.id}
+                  isHighlighted={activeHighlight?.id === r.id}
+                  highlightNonce={activeHighlight?.id === r.id ? activeHighlight.nonce : undefined}
+                  onRowMount={onRowMount}
                   isExpanded={expandedRowId === r.id}
                   copiedKey={copiedId === `utr-${r.id}` || copiedId === `setl-${r.id}` ? copiedId : null}
                   measureRef={virtualizer.measureElement}
@@ -640,6 +683,7 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
                   onDeny={onDeny}
                   onOpenConflict={onOpenConflict}
                   onOpenException={onOpenException}
+                  isLocked={isLocked}
                 />
               );
             })}

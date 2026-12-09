@@ -4,12 +4,12 @@ from fastapi import HTTPException, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.locks import lock_batch
 from app.core.logging import logger
 from app.repositories.bank_repo import BankRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.bank import BankUploadResponse
+from app.services.batch_lock import ensure_batch_unlocked
 from app.services.reconciliation import ReconciliationEngine
 from app.utils.csv_parser import BankCsvParser
 from app.utils.pdf_parser import (
@@ -41,29 +41,23 @@ class IngestionService:
 
         # Validate file type with generous browser & OS MIME type fallback
         content_type = (file.content_type or "").lower().strip()
-        valid_csv = (
-            ext in {"csv", "txt"}
-            or content_type in {
-                "text/csv",
-                "application/vnd.ms-excel",
-                "text/plain",
-                "application/octet-stream",
-                "text/comma-separated-values",
-                "application/csv",
-                "text/x-csv",
-            }
-        )
-        valid_pdf = (
-            ext == "pdf"
-            or content_type in {
-                "application/pdf",
-                "application/x-pdf",
-                "application/acrobat",
-                "applications/vnd.pdf",
-                "text/pdf",
-                "text/x-pdf",
-            }
-        )
+        valid_csv = ext in {"csv", "txt"} or content_type in {
+            "text/csv",
+            "application/vnd.ms-excel",
+            "text/plain",
+            "application/octet-stream",
+            "text/comma-separated-values",
+            "application/csv",
+            "text/x-csv",
+        }
+        valid_pdf = ext == "pdf" or content_type in {
+            "application/pdf",
+            "application/x-pdf",
+            "application/acrobat",
+            "applications/vnd.pdf",
+            "text/pdf",
+            "text/x-pdf",
+        }
 
         if not (valid_csv or valid_pdf):
             raise HTTPException(
@@ -120,13 +114,22 @@ class IngestionService:
                 if isinstance(column_mappings, str):
                     try:
                         import json
+
                         loaded = json.loads(column_mappings)
                         if isinstance(loaded, dict):
-                            parsed_mappings = {str(k).strip(): str(v).strip() for k, v in loaded.items() if v is not None and str(v).strip() != ""}
+                            parsed_mappings = {
+                                str(k).strip(): str(v).strip()
+                                for k, v in loaded.items()
+                                if v is not None and str(v).strip() != ""
+                            }
                     except Exception as ex:
                         logger.warning("invalid_column_mappings_json", error=str(ex))
                 elif isinstance(column_mappings, dict):
-                    parsed_mappings = {str(k).strip(): str(v).strip() for k, v in column_mappings.items() if v is not None and str(v).strip() != ""}
+                    parsed_mappings = {
+                        str(k).strip(): str(v).strip()
+                        for k, v in column_mappings.items()
+                        if v is not None and str(v).strip() != ""
+                    }
 
             lines = text_data.splitlines(keepends=True)
             parsed_rows = list(BankCsvParser.parse_csv_stream(iter(lines), custom_mappings=parsed_mappings))
@@ -140,7 +143,8 @@ class IngestionService:
         # Hold the batch lock from the first write until commit, so a webhook or sync on the same batch
         # cannot commit an older reconciliation snapshot over this one. It is taken before the audit
         # chain lock because every other writer gets that one later, when it flushes new log rows.
-        await lock_batch(self.session, batch_id)
+        # A signed-off period takes no new rows, so an upload cannot overwrite approved decisions.
+        await ensure_batch_unlocked(self.recon_repo, batch_id)
         await self.recon_repo.lock_batch_before_upload(batch_id)
         inserted_count = 0
         duplicate_count = 0

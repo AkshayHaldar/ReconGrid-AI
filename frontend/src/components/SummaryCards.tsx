@@ -16,8 +16,9 @@ import {
   Info,
   Zap,
 } from "lucide-react";
-import { DiagnosticType, ReconciliationRecordItem, ReconciliationStatus } from "@/lib/types";
+import { ReconciliationStatus, WaterfallSegmentId } from "@/lib/types";
 import { formatINR } from "@/lib/formatters";
+import { useFeeWaterfall } from "@/lib/useFeeWaterfall";
 import { FeeWaterfallBar } from "./FeeWaterfallBar";
 import { TaxScheduleCard } from "./TaxScheduleCard";
 import { FeeProfilePanel } from "./FeeProfilePanel";
@@ -25,27 +26,25 @@ import { FeeProfilePanel } from "./FeeProfilePanel";
 interface SummaryCardsProps {
   status: ReconciliationStatus | null;
   batchId?: string;
-  records?: ReconciliationRecordItem[];
-  activeDiagnostic?: DiagnosticType | "ALL" | string;
-  activeTab?: string;
+  activeStage?: WaterfallSegmentId | null;
   onOpenUpload: () => void;
   onOpenSync?: () => void;
   onFilterTab: (tab: string) => void;
-  onSelectDiagnostic?: (diagnostic: DiagnosticType | "ALL") => void;
+  onSelectStage?: (stage: WaterfallSegmentId | null) => void;
 }
 
 export const SummaryCards: React.FC<SummaryCardsProps> = ({
   status,
   batchId = "default",
-  records = [],
-  activeDiagnostic = "ALL",
-  activeTab = "ALL",
+  activeStage = null,
   onOpenUpload,
   onOpenSync,
   onFilterTab,
-  onSelectDiagnostic,
+  onSelectStage,
 }) => {
   const [hoveredSegment, setHoveredSegment] = useState<string | null>(null);
+  // A reloaded status means the ledger may have changed, so it also re-fetches the waterfall.
+  const feeWaterfall = useFeeWaterfall(batchId, status?.total_records ? status : null);
 
   if (!status || status.total_records === 0) {
     return (
@@ -296,12 +295,11 @@ export const SummaryCards: React.FC<SummaryCardsProps> = ({
 
       {/* Visual Fee & Tax Waterfall Breakdown Bar for Settlement Deductions */}
       <FeeWaterfallBar
-        records={records}
-        status={status}
-        activeDiagnostic={activeDiagnostic}
-        activeTab={activeTab}
-        onSelectDiagnostic={onSelectDiagnostic}
-        onFilterTab={onFilterTab}
+        waterfall={feeWaterfall.waterfall}
+        failed={feeWaterfall.failed}
+        onRetry={feeWaterfall.retry}
+        activeStage={activeStage}
+        onSelectStage={onSelectStage}
       />
 
       <TaxScheduleCard

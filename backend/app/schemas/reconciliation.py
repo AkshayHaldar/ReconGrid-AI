@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ReconciliationStatusResponse(BaseModel):
@@ -28,6 +28,12 @@ class ReconciliationStatusResponse(BaseModel):
     total_unresolved_variance: Decimal = Field(default=Decimal("0.00"), decimal_places=2)
     is_in_balance: bool = False
     last_reconciled_at: datetime | None = None
+
+    # Period close sign-off (see POST /{batch_id}/lock)
+    is_locked: bool = False
+    locked_at: datetime | None = None
+    locked_by: str | None = None
+    lock_note: str | None = None
 
     @field_validator(
         "total_ingested_amount",
@@ -131,6 +137,51 @@ class BatchApproveResponse(BaseModel):
     batch_id: str
 
 
+class LockBatchRequest(BaseModel):
+    """Sign-off details entered by the Finance Controller / CA when closing a period."""
+
+    locked_by: str = Field(
+        ..., min_length=2, max_length=255, description="Auditor name and firm, e.g. 'CA Ramesh, ABC & Co.'"
+    )
+    lock_note: str | None = Field(default=None, max_length=2000, description="Optional sign-off statement")
+
+    @field_validator("locked_by", mode="before")
+    @classmethod
+    def strip_locked_by(cls, v: Any) -> Any:
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("lock_note", mode="before")
+    @classmethod
+    def blank_note_is_none(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip() or None
+        return v
+
+
+class PreflightCheck(BaseModel):
+    id: str
+    label: str
+    passed: bool
+    detail: str
+
+
+class PreflightResult(BaseModel):
+    can_lock: bool
+    checks: list[PreflightCheck]
+    unresolved_variance: Decimal = Field(..., decimal_places=2)
+
+
+class BatchLockStatus(BaseModel):
+    batch_id: str
+    is_locked: bool
+    locked_at: datetime | None = None
+    locked_by: str | None = None
+    lock_note: str | None = None
+    closing_totals: dict[str, Any] | None = None
+    # Live pre-flight result; omitted once the batch is locked
+    preflight: PreflightResult | None = None
+
+
 class ConflictResolveRequest(BaseModel):
     chosen_settlement_id: str
     note: str | None = None
@@ -231,3 +282,48 @@ class ScorecardResponse(BaseModel):
         if isinstance(v, float):
             raise ValueError("Float values are strictly forbidden for numeric fields; use Decimal, str, or int.")
         return v
+
+
+class WaterfallStageCounts(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    gross_volume: int
+    mdr_fees: int
+    gst_on_fees: int
+    tds_194o: int
+    refund_deductions: int
+    net_bank_inflow: int
+
+
+class WaterfallStageShares(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    mdr_fees: Decimal = Field(..., decimal_places=2)
+    gst_on_fees: Decimal = Field(..., decimal_places=2)
+    tds_194o: Decimal = Field(..., decimal_places=2)
+    refund_deductions: Decimal = Field(..., decimal_places=2)
+    net_bank_inflow: Decimal = Field(..., decimal_places=2)
+
+
+class FeeWaterfallResponse(BaseModel):
+    """Full-batch fee and tax waterfall. Amounts are sent as decimal strings."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    batch_id: str
+    total_records: int
+    settlement_count: int
+    gross_volume: Decimal = Field(..., decimal_places=2)
+    mdr_fees: Decimal = Field(..., decimal_places=2)
+    gst_on_fees: Decimal = Field(..., decimal_places=2)
+    tds_194o: Decimal = Field(..., decimal_places=2)
+    refund_deductions: Decimal = Field(..., decimal_places=2)
+    expected_net_inflow: Decimal = Field(..., decimal_places=2)
+    net_bank_inflow: Decimal = Field(..., decimal_places=2)
+    variance: Decimal = Field(..., decimal_places=2)
+    is_in_balance: bool
+    unresolved_records: int
+    unlinked_records: int
+    unlinked_bank_inflow: Decimal = Field(..., decimal_places=2)
+    stage_counts: WaterfallStageCounts
+    share_of_gross: WaterfallStageShares

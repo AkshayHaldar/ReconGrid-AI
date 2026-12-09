@@ -1,7 +1,7 @@
 """Add merchant fee profiles.
 
-Revision ID: 0003_merchant_fee_profiles
-Revises: 0002
+Revision ID: 0004_merchant_fee_profiles
+Revises: 0003
 Create Date: 2026-11-28
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision: str = "0003_merchant_fee_profiles"
-down_revision: Union[str, Sequence[str], None] = "0002"
+revision: str = "0004_merchant_fee_profiles"
+down_revision: Union[str, Sequence[str], None] = "0003"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
