@@ -179,7 +179,7 @@ Tests share one database, so they run one at a time. Each test resets the data a
 ```bash
 cd backend
 ruff check .          # linting
-black --check .       # formatting check
+ruff format --check . # formatting check
 mypy .                # static type checking
 ```
 
@@ -187,7 +187,7 @@ To auto-fix linting and formatting issues:
 
 ```bash
 ruff check . --fix
-black .
+ruff format .
 ```
 
 ### Frontend
