@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import httpx
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.attribution import append_actor_attribution, stable_idempotency_key
@@ -17,6 +17,9 @@ from app.models.reconciliation_log import ReconciliationLog
 from app.services.attribution_archive import (
     ArchiveNotConfiguredError,
     ArchiveUnverifiableError,
+    _local_snapshot,
+    _make_envelope,
+    _verify_envelope,
     export_attribution_archive,
     verify_external_archive_coverage,
 )
@@ -51,11 +54,11 @@ def _configure_archive(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "ATTRIBUTION_ARCHIVE_AUTH_TOKEN", ARCHIVE_TOKEN)
 
 
-async def _create_attributed_log(session: AsyncSession) -> ReconciliationLog:
+async def _create_attributed_log(session: AsyncSession, suffix: str = "test") -> ReconciliationLog:
     bank = BankTransaction(
-        id="bank-archive-test",
+        id=f"bank-archive-{suffix}",
         batch_id=BATCH_ID,
-        row_hash="archive-row-hash",
+        row_hash=f"archive-row-hash-{suffix}",
         date=datetime(2026, 11, 29, tzinfo=UTC),
         amount=Decimal("100.00"),
         direction="CREDIT",
@@ -64,7 +67,7 @@ async def _create_attributed_log(session: AsyncSession) -> ReconciliationLog:
     session.add(bank)
     await session.flush()
     log = ReconciliationLog(
-        id="log-archive-test",
+        id=f"log-archive-{suffix}",
         bank_tx_id=bank.id,
         batch_id=BATCH_ID,
         match_status="SUGGESTED",
@@ -134,6 +137,70 @@ async def test_archive_export_is_idempotent_signed_and_readback_verified(
     assert len(stored) == 1
     assert len([request for request in requests if request.method == "POST"]) == 2
     assert all(request.headers["idempotency-key"] == first.export_id for request in requests if request.method == "POST")
+
+
+@pytest.mark.asyncio
+async def test_local_archive_snapshot_batches_attribution_verification_queries(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _configure_archive(monkeypatch)
+    for index in range(8):
+        await _create_attributed_log(db_session, str(index))
+    await db_session.flush()
+
+    statements: list[str] = []
+    connection = db_session.get_bind()
+
+    def capture_statement(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(connection, "before_cursor_execute", capture_statement)
+    try:
+        payload, integrity_valid = await _local_snapshot(db_session, BATCH_ID)
+    finally:
+        event.remove(connection, "before_cursor_execute", capture_statement)
+
+    assert integrity_valid
+    assert payload["checkpoint_count"] == 8
+    assert sum("FROM reconciliation_actor_attributions" in query for query in statements) == 1
+    assert sum("FROM reconciliation_attribution_checkpoints" in query for query in statements) == 1
+
+
+@pytest.mark.asyncio
+async def test_archive_coverage_batches_archived_checkpoint_head_queries(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _configure_archive(monkeypatch)
+    for index in range(8):
+        await _create_attributed_log(db_session, str(index))
+    transport, _, _ = _archive_transport()
+    await export_attribution_archive(db_session, BATCH_ID, transport=transport)
+
+    statements: list[str] = []
+    connection = db_session.get_bind()
+
+    def capture_statement(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(connection, "before_cursor_execute", capture_statement)
+    try:
+        coverage = await verify_external_archive_coverage(db_session, BATCH_ID, transport=transport)
+    finally:
+        event.remove(connection, "before_cursor_execute", capture_statement)
+
+    assert coverage.status == "CURRENT"
+    assert sum("FROM reconciliation_actor_attributions" in query for query in statements) == 2
+
+
+def test_archive_rejects_weak_historical_verification_keys():
+    weak_key = "w" * 31
+    payload = {"batch_id": BATCH_ID, "checkpoint_count": 0, "checkpoints": []}
+    envelope = _make_envelope(payload, "historical-weak", weak_key)
+
+    with pytest.raises(ArchiveUnverifiableError, match="unavailable"):
+        _verify_envelope(envelope, {"historical-weak": weak_key}, BATCH_ID)
 
 
 @pytest.mark.asyncio

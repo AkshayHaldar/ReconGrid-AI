@@ -71,6 +71,54 @@ def test_attribution_keyring_requires_valid_ids_and_strong_current_key():
         )
 
 
+def test_user_ids_are_limited_after_whitespace_is_trimmed():
+    credential = ApiCredential(
+        token_sha256="a" * 64,
+        user_id=f" {'u' * 255} ",
+        role="ADMIN",
+    )
+    assert credential.user_id == "u" * 255
+
+    with pytest.raises(ValidationError, match="255 characters"):
+        ApiCredential(token_sha256="a" * 64, user_id=f" {'u' * 256} ", role="ADMIN")
+
+    configured = Settings(
+        _env_file=None,
+        AUTH_DEV_BYPASS=True,
+        AUTH_DEV_USER_ID=f" {'u' * 255} ",
+        AUTH_DEV_ROLE="ADMIN",
+    )
+    assert configured.AUTH_DEV_USER_ID == "u" * 255
+    with pytest.raises(ValidationError, match="AUTH_DEV_USER_ID"):
+        Settings(
+            _env_file=None,
+            AUTH_DEV_BYPASS=True,
+            AUTH_DEV_USER_ID=f" {'u' * 256} ",
+            AUTH_DEV_ROLE="ADMIN",
+        )
+
+
+def test_all_historical_attribution_and_archive_keys_must_be_strong():
+    with pytest.raises(ValidationError, match="at least 32 bytes"):
+        Settings(
+            _env_file=None,
+            ATTRIBUTION_SIGNING_KEY_ID="current",
+            ATTRIBUTION_SIGNING_KEYRING_JSON={"current": "a" * 40, "historical": "h" * 31},
+        )
+
+    with pytest.raises(ValidationError, match="at least 32 bytes"):
+        Settings(
+            _env_file=None,
+            ATTRIBUTION_SIGNING_KEY_ID="current",
+            ATTRIBUTION_SIGNING_KEYRING_JSON={"current": "a" * 40},
+            ATTRIBUTION_ARCHIVE_SIGNING_KEY_ID="archive-current",
+            ATTRIBUTION_ARCHIVE_SIGNING_KEYRING_JSON={
+                "archive-current": "b" * 40,
+                "archive-historical": "h" * 31,
+            },
+        )
+
+
 def test_archive_destination_requires_https_allowlist_auth_and_independent_key():
     base = {
         "ATTRIBUTION_SIGNING_KEY_ID": "attribution-primary",

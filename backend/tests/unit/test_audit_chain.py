@@ -10,7 +10,7 @@ from decimal import Decimal
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
-from httpx import ASGITransport
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -554,6 +554,7 @@ def test_migration_backfills_existing_rows_into_a_valid_chain(tmp_path, monkeypa
     command.upgrade(cfg, "0002")
     command.upgrade(cfg, "0003")
     command.upgrade(cfg, "0004")
+    command.upgrade(cfg, "0005")
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session

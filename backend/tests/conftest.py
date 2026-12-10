@@ -168,7 +168,7 @@ async def setup_test_database(
                     "TRUNCATE TABLE bank_transactions, razorpay_settlements, "
                     "razorpay_refunds, reconciliation_logs, qa_interaction_logs, "
                     "processed_webhook_events, reconciliation_actor_attributions, "
-                    "reconciliation_attribution_checkpoints CASCADE;"
+                    "reconciliation_attribution_checkpoints, reconciliation_batches CASCADE;"
                 )
             )
 

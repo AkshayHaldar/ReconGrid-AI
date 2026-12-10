@@ -7,25 +7,41 @@ from decimal import Decimal
 
 import pytest
 from httpx import ASGITransport
-from sqlalchemy import select
+from sqlalchemy import Engine, event, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.attribution import append_actor_attribution, stable_idempotency_key
+from app.core.config import settings
 from app.main import app
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
-from app.models.reconciliation_actor_attribution import ReconciliationActorAttribution
+from app.models.reconciliation_actor_attribution import (
+    ReconciliationActorAttribution,
+    ReconciliationAttributionCheckpoint,
+)
 from app.models.reconciliation_log import ReconciliationLog
 from tests.api_client import authenticated_client
 
 
 async def test_single_human_decisions_append_history_and_undo_the_active_successor(db_session: AsyncSession):
     bank = BankTransaction(
-        id="audit-bank", batch_id="audit", row_hash="audit-human-actions",
-        date=datetime(2026, 11, 26, tzinfo=UTC), amount=Decimal("100.00"), direction="CREDIT", description="Audit fixture",
+        id="audit-bank",
+        batch_id="audit",
+        row_hash="audit-human-actions",
+        date=datetime(2026, 11, 26, tzinfo=UTC),
+        amount=Decimal("100.00"),
+        direction="CREDIT",
+        description="Audit fixture",
     )
     original = ReconciliationLog(
-        id="audit-original", bank_tx_id=bank.id, batch_id="audit", match_status="SUGGESTED",
-        match_tier="TIER_2", confidence_score=0.95, diagnostic_type="FUZZY_MATCH", diagnostic_note="Initial suggestion",
+        id="audit-original",
+        bank_tx_id=bank.id,
+        batch_id="audit",
+        match_status="SUGGESTED",
+        match_tier="TIER_2",
+        confidence_score=0.95,
+        diagnostic_type="FUZZY_MATCH",
+        diagnostic_note="Initial suggestion",
     )
     db_session.add_all((bank, original))
     await db_session.commit()
@@ -58,7 +74,11 @@ async def test_single_human_decisions_append_history_and_undo_the_active_success
         reverted_denial = response.json()["data"]
         assert reverted_denial["match_status"] == "SUGGESTED" and reverted_denial["human_action"] is None
         assert (await client.post(f"{route}/{reverted_denial['id']}/revert", json={})).status_code == 409
-        assert (await client.post(f"{route}/{reverted_denial['id']}/resolve-conflict", json={"chosen_settlement_id": "DISMISS"})).status_code == 409
+        assert (
+            await client.post(
+                f"{route}/{reverted_denial['id']}/resolve-conflict", json={"chosen_settlement_id": "DISMISS"}
+            )
+        ).status_code == 409
 
     await db_session.refresh(original)
     assert original.superseded and original.superseded_by_id == approved["id"]
@@ -68,28 +88,256 @@ async def test_single_human_decisions_append_history_and_undo_the_active_success
     assert approval.match_status == "MATCHED" and approval.human_action == "APPROVED"
 
 
+@pytest.mark.asyncio
+async def test_stale_idempotency_replay_does_not_hide_reapproval_after_revert(db_session: AsyncSession):
+    bank = BankTransaction(
+        id="idempotency-bank",
+        batch_id="idempotency-replay",
+        row_hash="idempotency-replay-bank",
+        date=datetime(2026, 11, 26, tzinfo=UTC),
+        amount=Decimal("100.00"),
+        direction="CREDIT",
+        description="Idempotency replay fixture",
+    )
+    original = ReconciliationLog(
+        id="idempotency-original",
+        bank_tx_id=bank.id,
+        batch_id="idempotency-replay",
+        match_status="SUGGESTED",
+        match_tier="TIER_2",
+        confidence_score=0.95,
+        diagnostic_type="FUZZY_MATCH",
+        diagnostic_note="Initial suggestion",
+    )
+    db_session.add_all((bank, original))
+    await db_session.commit()
+    route = "/api/v1/reconciliation/records"
+    headers = {"Idempotency-Key": "repeat-approval"}
+
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.post(f"{route}/{original.id}/approve", json={}, headers=headers)
+        assert first.status_code == 200
+        first_approval = first.json()["data"]
+        replay = await client.post(f"{route}/{original.id}/approve", json={}, headers=headers)
+        assert replay.status_code == 200
+        assert replay.json()["data"]["id"] == first_approval["id"]
+
+        reverted = await client.post(f"{route}/{first_approval['id']}/revert", json={})
+        assert reverted.status_code == 200
+        suggested = reverted.json()["data"]
+        assert suggested["match_status"] == "SUGGESTED"
+
+        stale_replay = await client.post(f"{route}/{original.id}/approve", json={}, headers=headers)
+        assert stale_replay.status_code == 409
+        reapproved = await client.post(f"{route}/{suggested['id']}/approve", json={}, headers=headers)
+        assert reapproved.status_code == 200
+        second_approval = reapproved.json()["data"]
+        assert second_approval["id"] != first_approval["id"]
+        assert second_approval["match_status"] == "MATCHED"
+
+    active_suggestion = await db_session.get(ReconciliationLog, suggested["id"])
+    assert active_suggestion is not None and active_suggestion.superseded
+    actions = (
+        await db_session.scalars(
+            select(ReconciliationActorAttribution.action).where(
+                ReconciliationActorAttribution.reconciliation_log_id.in_(
+                    [first_approval["id"], suggested["id"], second_approval["id"]]
+                )
+            )
+        )
+    ).all()
+    assert list(actions).count("APPROVED") == 2
+    assert list(actions).count("REVERTED") == 1
+
+
+@pytest.mark.asyncio
+async def test_demo_reset_removes_attribution_children_only_for_requested_batch(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    attribution_key = "demo-reset-attribution-key-material-00000001"
+    monkeypatch.setattr(settings, "ATTRIBUTION_SIGNING_KEY_ID", "demo-reset-key")
+    monkeypatch.setattr(settings, "ATTRIBUTION_SIGNING_KEYRING_JSON", {"demo-reset-key": attribution_key})
+
+    logs = []
+    for suffix, batch_id in (("target", "demo-reset-target"), ("other", "demo-reset-other")):
+        bank = BankTransaction(
+            id=f"demo-reset-bank-{suffix}",
+            batch_id=batch_id,
+            row_hash=f"demo-reset-row-{suffix}",
+            date=datetime(2026, 11, 26, tzinfo=UTC),
+            amount=Decimal("100.00"),
+            direction="CREDIT",
+            description="Demo reset fixture",
+        )
+        log = ReconciliationLog(
+            id=f"demo-reset-log-{suffix}",
+            bank_tx_id=bank.id,
+            batch_id=batch_id,
+            match_status="MATCHED",
+            match_tier="TIER_2",
+            human_action="APPROVED",
+            diagnostic_type="FUZZY_MATCH",
+            diagnostic_note="Demo reset fixture",
+        )
+        db_session.add_all((bank, log))
+        await db_session.flush()
+        await append_actor_attribution(
+            db_session,
+            log=log,
+            action="APPROVED",
+            actor_id="test:admin",
+            acted_at=datetime(2026, 11, 26, 12, 0, tzinfo=UTC),
+            idempotency_key=stable_idempotency_key("demo-reset", {"log_id": log.id}),
+        )
+        logs.append(log)
+    await db_session.commit()
+    target_id, other_id = logs[0].id, logs[1].id
+
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/api/v1/demo/reset?batch_id=demo-reset-target")
+    assert response.status_code == 200
+
+    db_session.expire_all()
+    assert await db_session.get(ReconciliationLog, target_id) is None
+    assert (
+        await db_session.scalar(
+            select(ReconciliationActorAttribution).where(
+                ReconciliationActorAttribution.reconciliation_log_id == target_id
+            )
+        )
+        is None
+    )
+    assert (
+        await db_session.scalar(
+            select(ReconciliationAttributionCheckpoint).where(
+                ReconciliationAttributionCheckpoint.reconciliation_log_id == target_id
+            )
+        )
+        is None
+    )
+    assert await db_session.get(ReconciliationLog, other_id) is not None
+    assert (
+        await db_session.scalar(
+            select(ReconciliationAttributionCheckpoint).where(
+                ReconciliationAttributionCheckpoint.reconciliation_log_id == other_id
+            )
+        )
+        is not None
+    )
+
+
+@pytest.mark.asyncio
+async def test_verify_audit_chain_batches_attribution_database_queries(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    batch_id = "verify-attribution-batch"
+    monkeypatch.setattr(settings, "ATTRIBUTION_SIGNING_KEY_ID", "verify-batch-key")
+    monkeypatch.setattr(
+        settings,
+        "ATTRIBUTION_SIGNING_KEYRING_JSON",
+        {"verify-batch-key": "verify-attribution-key-material-000000001"},
+    )
+    for index in range(8):
+        bank = BankTransaction(
+            id=f"verify-batch-bank-{index}",
+            batch_id=batch_id,
+            row_hash=f"verify-batch-row-{index}",
+            date=datetime(2026, 11, 26, tzinfo=UTC),
+            amount=Decimal("100.00"),
+            direction="CREDIT",
+            description="Audit verification fixture",
+        )
+        log = ReconciliationLog(
+            id=f"verify-batch-log-{index}",
+            bank_tx_id=bank.id,
+            batch_id=batch_id,
+            match_status="MATCHED",
+            match_tier="TIER_2",
+            human_action="APPROVED",
+            diagnostic_type="FUZZY_MATCH",
+            diagnostic_note="Audit verification fixture",
+        )
+        db_session.add_all((bank, log))
+        await db_session.flush()
+        await append_actor_attribution(
+            db_session,
+            log=log,
+            action="APPROVED",
+            actor_id="test:admin",
+            acted_at=datetime(2026, 11, 26, 12, 0, tzinfo=UTC),
+            idempotency_key=stable_idempotency_key("verify-batch", {"log_id": log.id}),
+        )
+    await db_session.commit()
+
+    statements: list[str] = []
+
+    def capture_statement(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", capture_statement)
+    try:
+        async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(f"/api/v1/reconciliation/{batch_id}/verify-audit-chain")
+    finally:
+        event.remove(Engine, "before_cursor_execute", capture_statement)
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["attribution"]["status"] == "VALID"
+    assert len(data["attribution"]["statuses"]) == 8
+    assert sum("reconciliation_actor_attributions" in query.lower() for query in statements) == 1
+    assert sum("reconciliation_attribution_checkpoints" in query.lower() for query in statements) == 1
+
+
 @pytest.mark.parametrize("active_claim", ["MATCHED", "SUGGESTED"])
 async def test_reverting_denial_preserves_another_active_settlement_claim(db_session: AsyncSession, active_claim: str):
     now = datetime.now(UTC)
     settlement = RazorpaySettlement(
-        id="claimed-settlement", settlement_id="setl_active_claim", amount=Decimal("100.00"), settlement_created_at=now,
+        id="claimed-settlement",
+        settlement_id="setl_active_claim",
+        amount=Decimal("100.00"),
+        settlement_created_at=now,
     )
     denied_tx = BankTransaction(
-        id="denied-tx", batch_id="revert-claim", row_hash="denied-tx", date=now,
-        amount=Decimal("100.00"), direction="CREDIT", description="Denied transaction",
+        id="denied-tx",
+        batch_id="revert-claim",
+        row_hash="denied-tx",
+        date=now,
+        amount=Decimal("100.00"),
+        direction="CREDIT",
+        description="Denied transaction",
     )
     claimant_tx = BankTransaction(
-        id="claimant-tx", batch_id="revert-claim", row_hash="claimant-tx", date=now,
-        amount=Decimal("100.00"), direction="CREDIT", description="Claimant transaction",
+        id="claimant-tx",
+        batch_id="revert-claim",
+        row_hash="claimant-tx",
+        date=now,
+        amount=Decimal("100.00"),
+        direction="CREDIT",
+        description="Claimant transaction",
     )
     denied = ReconciliationLog(
-        id="denied-log", batch_id="revert-claim", bank_tx_id=denied_tx.id, rzp_settlement_id=settlement.id,
-        match_status="EXCEPTION", human_action="DENIED", match_tier="TIER_2",
-        diagnostic_type="UNRESOLVED", diagnostic_note="Suggestion denied",
+        id="denied-log",
+        batch_id="revert-claim",
+        bank_tx_id=denied_tx.id,
+        rzp_settlement_id=settlement.id,
+        match_status="EXCEPTION",
+        human_action="DENIED",
+        match_tier="TIER_2",
+        diagnostic_type="UNRESOLVED",
+        diagnostic_note="Suggestion denied",
     )
     claimant = ReconciliationLog(
-        id="claimant-log", batch_id="revert-claim", bank_tx_id=claimant_tx.id, rzp_settlement_id=settlement.id,
-        match_status=active_claim, match_tier="TIER_2", diagnostic_type="FUZZY_MATCH", diagnostic_note="Active claim",
+        id="claimant-log",
+        batch_id="revert-claim",
+        bank_tx_id=claimant_tx.id,
+        rzp_settlement_id=settlement.id,
+        match_status=active_claim,
+        match_tier="TIER_2",
+        diagnostic_type="FUZZY_MATCH",
+        diagnostic_note="Active claim",
     )
     db_session.add_all((settlement, denied_tx, claimant_tx, denied, claimant))
     await db_session.commit()

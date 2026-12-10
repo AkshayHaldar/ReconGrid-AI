@@ -12,10 +12,12 @@ import { ConflictDrawer } from "@/components/ConflictDrawer";
 import { ExceptionDrawer } from "@/components/ExceptionDrawer";
 import { SettlementQaPanel } from "@/components/SettlementQaPanel";
 import { TallyExportModal } from "@/components/TallyExportModal";
+import { SignOffModal } from "@/components/SignOffModal";
 import { CheckCircle2, RotateCcw, X, AlertTriangle } from "lucide-react";
 import {
   ReconciliationRecordItem,
   ReconciliationStatus,
+  WaterfallSegmentId,
 } from "@/lib/types";
 import {
   API_BASE,
@@ -52,6 +54,7 @@ export default function DashboardPage() {
   const [status, setStatus] = useState<ReconciliationStatus | null>(null);
   const [activeTab, setActiveTabState] = useState("ALL");
   const [selectedDiagnostic, setSelectedDiagnosticState] = useState("ALL");
+  const [waterfallStage, setWaterfallStageState] = useState<WaterfallSegmentId | null>(null);
   const [searchQuery, setSearchQueryState] = useState("");
   const [selectedBank, setSelectedBankState] = useState("ALL");
   const activeBatchId = BANK_BATCH_MAP[selectedBank] ?? "default";
@@ -65,6 +68,7 @@ export default function DashboardPage() {
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isQaOpen, setIsQaOpen] = useState(false);
   const [isTallyConfirmOpen, setIsTallyConfirmOpen] = useState(false);
+  const [isSignOffOpen, setIsSignOffOpen] = useState(false);
   const [conflictTarget, setConflictTarget] = useState<ReconciliationRecordItem | null>(null);
   const [exceptionTarget, setExceptionTarget] = useState<ReconciliationRecordItem | null>(null);
 
@@ -79,13 +83,31 @@ export default function DashboardPage() {
   const [anchorId, setAnchorId] = useState<string>();
   const [fromDate, setFromDate] = useState<string | undefined>();
   const [toDate, setToDate] = useState<string | undefined>();
-  const setActiveTab = (value: string) => { setAnchorId(undefined); setActiveTabState(value); };
-  const setSelectedDiagnostic = (value: string) => { setAnchorId(undefined); setSelectedDiagnosticState(value); };
+  // Picking a tab or diagnostic leaves the waterfall card filter, so the two never narrow each other unseen.
+  const setActiveTab = (value: string) => {
+    setAnchorId(undefined);
+    setWaterfallStageState(null);
+    setActiveTabState(value);
+  };
+  const setSelectedDiagnostic = (value: string) => {
+    setAnchorId(undefined);
+    setWaterfallStageState(null);
+    setSelectedDiagnosticState(value);
+  };
+  // A waterfall card lists exactly the rows behind its figures, so it starts from all tabs and diagnostics.
+  const setWaterfallStage = (stage: WaterfallSegmentId | null) => {
+    setAnchorId(undefined);
+    setActiveTabState("ALL");
+    setSelectedDiagnosticState("ALL");
+    setWaterfallStageState(stage);
+  };
   const setSearchQuery = (value: string) => { setAnchorId(undefined); setSearchQueryState(value); };
   const setSelectedBank = (value: string) => {
     ledgerView.current += 1;
     setAnchorId(undefined);
     setToast(null);
+    setStatus(null);
+    setIsSignOffOpen(false);
     setSelectedBankState(value);
   };
   const handleDateRangeChange = (from?: string, to?: string) => {
@@ -101,16 +123,22 @@ export default function DashboardPage() {
   const query = useMemo<RecordQuery>(() => ({
     batchId: activeBatchId, status: activeTab, search: searchQuery,
     diagnostic: selectedDiagnostic, sort, direction,
-    fromDate, toDate,
-  }), [activeBatchId, activeTab, searchQuery, selectedDiagnostic, sort, direction, fromDate, toDate]);
+    fromDate, toDate, waterfallStage: waterfallStage ?? undefined,
+  }), [activeBatchId, activeTab, searchQuery, selectedDiagnostic, sort, direction, fromDate, toDate, waterfallStage]);
   const ledger = useLedgerRecords(query, anchorId);
   const { records, loading, pager } = ledger;
   const setRecords = pager.setRecords;
+  // Only the newest status request may write: a slow reply for another bank must not set this one's lock state.
+  const statusRequest = useRef(0);
   const loadStatus = useCallback(async () => {
+    const request = ++statusRequest.current;
     const view = ledgerView.current;
-    const updatedStatus = await fetchStatus(activeBatchId);
-    if (view === ledgerView.current) setStatus(updatedStatus);
+    const next = await fetchStatus(activeBatchId);
+    if (request === statusRequest.current && view === ledgerView.current) setStatus(next);
   }, [activeBatchId]);
+  // Month-end close: a signed-off batch is read-only (the API answers 423 to writes).
+  const isLocked = Boolean(status?.is_locked);
+  const isBatchLockedError = (err: unknown) => (err as { code?: string } | null)?.code === "BATCH_LOCKED";
   const loadData = useCallback(async () => {
     setActionError(null);
     try {
@@ -124,6 +152,7 @@ export default function DashboardPage() {
   useEffect(() => { void loadStatus().catch(() => setActionError("Unable to load dashboard status.")); }, [loadStatus]);
 
   const openConflict = async (record: ReconciliationRecordItem) => {
+    if (isLocked) return;
     const request = ++conflictRequest.current;
     setConflictLoading(true);
     setActionError(null);
@@ -131,7 +160,7 @@ export default function DashboardPage() {
       const candidates = record.rzp_settlement_db_id ? await collectRecordWindows({
         // Resolving displaces claimants across the batch, including dates hidden in the ledger.
         ...query, fromDate: undefined, toDate: undefined,
-        status: "CONFLICT", search: "", diagnostic: "ALL",
+        status: "CONFLICT", search: "", diagnostic: "ALL", waterfallStage: undefined,
         settlementId: record.rzp_settlement_db_id,
       }) : [];
       if (request !== conflictRequest.current) return;
@@ -199,6 +228,7 @@ export default function DashboardPage() {
 
   // Handle single-click Approve with Optimistic UI & Undo Toast
   const handleApprove = async (recordId: string) => {
+    if (isLocked) return;
     const view = ledgerView.current;
     const targetRecord = records.find((r) => r.id === recordId);
     if (!targetRecord) return;
@@ -233,9 +263,12 @@ export default function DashboardPage() {
       console.error("Approve failed:", err);
       // Revert on error
       setRecords((prev) => prev.map((r) => (r.id === recordId ? targetRecord : r)));
+      if (isBatchLockedError(err)) void loadData();
       setToast({
         id: `toast-err-${Date.now()}`,
-        message: "Failed to save approval. Reverted changes.",
+        message: isBatchLockedError(err)
+          ? "This period was signed off. The ledger is read-only."
+          : "Failed to save approval. Reverted changes.",
         type: "deny",
         recordId,
       });
@@ -244,6 +277,7 @@ export default function DashboardPage() {
 
   // Handle single-click Deny with Optimistic UI & Undo Toast
   const handleDeny = async (recordId: string) => {
+    if (isLocked) return;
     const view = ledgerView.current;
     const targetRecord = records.find((r) => r.id === recordId);
     if (!targetRecord) return;
@@ -278,9 +312,12 @@ export default function DashboardPage() {
       if (view !== ledgerView.current) return;
       console.error("Deny failed:", err);
       setRecords((prev) => prev.map((r) => (r.id === recordId ? targetRecord : r)));
+      if (isBatchLockedError(err)) void loadData();
       setToast({
         id: `toast-err-${Date.now()}`,
-        message: "Failed to save denial. Reverted changes.",
+        message: isBatchLockedError(err)
+          ? "This period was signed off. The ledger is read-only."
+          : "Failed to save denial. Reverted changes.",
         type: "deny",
         recordId,
       });
@@ -289,7 +326,7 @@ export default function DashboardPage() {
 
   // Handle Undo from Toast
   const handleUndo = async () => {
-    if (!toast?.previousRecord) return;
+    if (isLocked || !toast?.previousRecord) return;
     const view = ledgerView.current;
     const { previousRecord, recordId } = toast;
     if (!recordId) return;
@@ -316,6 +353,7 @@ export default function DashboardPage() {
 
   // Handle Batch Approve High-Confidence (≥90%)
   const handleBatchApprove = async () => {
+    if (isLocked) return;
     if (activeTab !== "ALL" && activeTab !== "SUGGESTED") return;
     setActionError(null);
     setBatchApproveLoading(true);
@@ -352,11 +390,14 @@ export default function DashboardPage() {
     chosenSettlementId: string,
     note?: string
   ) => {
+    // Throw, so the drawer shows the reason and stays open instead of closing as if it had resolved.
+    if (isLocked) throw new Error("This period was signed off. The ledger is read-only.");
     try {
       await resolveConflict(recordId, chosenSettlementId, note);
       await loadData();
     } catch (err) {
       console.error("Resolve conflict failed:", err);
+      if (isBatchLockedError(err)) void loadData();
       throw err;
     }
   };
@@ -413,6 +454,11 @@ export default function DashboardPage() {
         onExportTally={handleExportTally}
         onExportXlsx={handleExportXlsx}
         periodDate={status?.last_reconciled_at}
+        onOpenSignOff={() => setIsSignOffOpen(true)}
+        isLocked={isLocked}
+        lockedBy={status?.locked_by}
+        lockedAt={status?.locked_at}
+        lockNote={status?.lock_note}
       />
 
       <TallyExportModal
@@ -435,16 +481,14 @@ export default function DashboardPage() {
         <SummaryCards
           status={status}
           batchId={activeBatchId}
-          records={records}
-          activeDiagnostic={selectedDiagnostic}
-          activeTab={activeTab}
+          activeStage={waterfallStage}
           onOpenUpload={() => setIsUploadOpen(true)}
           onOpenSync={() => setIsSyncOpen(true)}
           onFilterTab={(tab) => {
             setActiveTab(tab);
             setSelectedDiagnostic("ALL");
           }}
-          onSelectDiagnostic={(diag) => setSelectedDiagnostic(diag)}
+          onSelectStage={setWaterfallStage}
         />
 
         {!isEmpty && (
@@ -467,6 +511,7 @@ export default function DashboardPage() {
               toDate={toDate}
               onDateRangeChange={handleDateRangeChange}
               periodDate={status?.last_reconciled_at}
+              isLocked={isLocked}
             />
 
              <ReconciliationTable
@@ -486,6 +531,7 @@ export default function DashboardPage() {
                 onDeny={handleDeny}
                 onOpenConflict={openConflict}
                 onOpenException={(r) => setExceptionTarget(r)}
+                isLocked={isLocked}
                 loading={loading}
               />
             </>
@@ -494,6 +540,7 @@ export default function DashboardPage() {
       {/* Slide-out Settlement Q&A Copilot Panel */}
       <SettlementQaPanel
         isOpen={isQaOpen}
+        batchId={activeBatchId}
         onClose={() => setIsQaOpen(false)}
         onSelectRecord={handleSelectRecordFromQa}
       />
@@ -504,6 +551,15 @@ export default function DashboardPage() {
         batchId={activeBatchId}
         onClose={() => setIsUploadOpen(false)}
         onUploadSuccess={loadData}
+      />
+
+      {/* Month-end Close & Sign Off */}
+      <SignOffModal
+        isOpen={isSignOffOpen}
+        onClose={() => setIsSignOffOpen(false)}
+        batchId={activeBatchId}
+        periodDate={status?.last_reconciled_at}
+        onLocked={loadData}
       />
 
       {/* Demo Sync / Synthetic Seeder Modal */}

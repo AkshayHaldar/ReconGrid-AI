@@ -111,14 +111,8 @@ async def get_mutation_db() -> AsyncGenerator[AsyncSession, None]:
         return
 
     async with async_session_factory() as session:
-        try:
-            async with session.begin():
-                yield session
-        except Exception:
-            await session.rollback()
-            raise
-        finally:
-            await session.close()
+        async with session.begin():
+            yield session
 
 
 async def init_db() -> None:

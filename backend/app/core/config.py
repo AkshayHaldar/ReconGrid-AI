@@ -17,6 +17,10 @@ _SIGNING_KEY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SECRET_VALUE_RE = re.compile(r"^[A-Za-z0-9._~+/\-]+=*$")
 
 
+def is_strong_signing_key(value: str) -> bool:
+    return isinstance(value, str) and len(value.encode("utf-8")) >= 32 and bool(_SECRET_VALUE_RE.fullmatch(value))
+
+
 class ApiCredential(BaseModel):
     """Digest and principal mapping for one configured API bearer credential."""
 
@@ -37,6 +41,8 @@ class ApiCredential(BaseModel):
         value = value.strip()
         if not value:
             raise ValueError("user_id must not be empty.")
+        if len(value) > 255:
+            raise ValueError("user_id must not exceed 255 characters.")
         return value
 
 
@@ -88,7 +94,7 @@ class Settings(BaseSettings):
         "http://localhost:8000",
         "http://127.0.0.1:8000",
     ]
-    MAX_CSV_UPLOAD_MB: int = 10
+    MAX_CSV_UPLOAD_MB: int = 15
     MAX_CSV_ROWS: int = 50000
     RECONCILIATION_TOLERANCE_INR: Decimal = Decimal("1.00")
     FUZZY_MATCH_CONFIDENCE_THRESHOLD: float = 0.90
@@ -143,10 +149,14 @@ class Settings(BaseSettings):
             if previous_role != credential.role:
                 raise ValueError("All API credentials for a user_id must have the same role.")
 
+        self.AUTH_DEV_USER_ID = self.AUTH_DEV_USER_ID.strip()
+        if len(self.AUTH_DEV_USER_ID) > 255:
+            raise ValueError("AUTH_DEV_USER_ID must not exceed 255 characters.")
+
         if self.AUTH_DEV_BYPASS:
             if self.ENV != "development":
                 raise ValueError("AUTH_DEV_BYPASS may only be enabled when ENV=development.")
-            if not self.AUTH_DEV_USER_ID.strip() or self.AUTH_DEV_ROLE is None:
+            if not self.AUTH_DEV_USER_ID or self.AUTH_DEV_ROLE is None:
                 raise ValueError("AUTH_DEV_USER_ID and AUTH_DEV_ROLE are required when AUTH_DEV_BYPASS is enabled.")
 
         self._validate_signing_keyring(
@@ -229,11 +239,8 @@ class Settings(BaseSettings):
                 raise ValueError(f"{name} contains an invalid key ID.")
             if not isinstance(key, str) or not key:
                 raise ValueError(f"{name} values must be non-empty strings.")
-        current_key = ring.get(current_key_id)
-        if current_key is not None and (
-            len(current_key.encode("utf-8")) < 32 or not _SECRET_VALUE_RE.fullmatch(current_key)
-        ):
-            raise ValueError(f"The current key in {name} must be a printable secret of at least 32 bytes.")
+            if not is_strong_signing_key(key):
+                raise ValueError(f"{name} values must be printable secrets of at least 32 bytes.")
 
     @staticmethod
     def _archive_authority(value: str, *, is_url: bool) -> str:

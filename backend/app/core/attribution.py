@@ -3,6 +3,8 @@
 import hashlib
 import hmac
 import json
+from collections import defaultdict
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -10,7 +12,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
+from app.core.config import is_strong_signing_key, settings
 from app.models.reconciliation_actor_attribution import (
     ReconciliationActorAttribution,
     ReconciliationAttributionCheckpoint,
@@ -18,6 +20,7 @@ from app.models.reconciliation_actor_attribution import (
 from app.models.reconciliation_log import ReconciliationLog
 
 ATTRIBUTION_HASH_VERSION = 1
+ATTRIBUTION_VERIFY_BATCH_SIZE = 400
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,13 @@ class AttributionVerificationResult:
     tampered: bool
     event_count: int
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ActorAttributionVerificationState:
+    result: AttributionVerificationResult
+    checkpoint: ReconciliationAttributionCheckpoint | None
+    latest_event: ReconciliationActorAttribution | None
 
 
 class SigningKeyUnavailableError(RuntimeError):
@@ -52,13 +62,14 @@ def require_current_signing_key() -> tuple[str, str]:
     key = ring.get(key_id)
     if not key:
         raise SigningKeyUnavailableError("The current attribution signing key is unavailable.")
-    if len(key.encode("utf-8")) < 32 or not key.isascii() or not key.isprintable() or any(char.isspace() for char in key):
+    if not is_strong_signing_key(key):
         raise SigningKeyUnavailableError("The current attribution signing key is too short.")
     return key_id, key
 
 
 def key_for_id(key_id: str) -> str | None:
-    return signing_keyring().get(key_id)
+    key = signing_keyring().get(key_id)
+    return key if key is not None and is_strong_signing_key(key) else None
 
 
 def stable_idempotency_key(scope: str, fields: dict[str, Any]) -> str:
@@ -215,94 +226,73 @@ async def append_actor_attribution(
     return event
 
 
-async def verify_actor_attribution(
-    session: AsyncSession,
-    log: ReconciliationLog,
-) -> AttributionVerificationResult:
-    def row_value(name: str) -> Any:
+def _row_value(row: Any, name: str) -> Any:
+    try:
+        return getattr(row, name)
+    except AttributeError:
+        mapping = getattr(row, "_mapping", None)
+        if mapping is None:
+            return None
         try:
-            return getattr(log, name)
-        except AttributeError:
-            mapping = getattr(log, "_mapping", None)
-            if mapping is None:
-                return None
-            try:
-                return mapping[name]
-            except KeyError:
-                return None
+            return mapping[name]
+        except KeyError:
+            return None
 
-    reconciliation_log_id = str(row_value("id"))
-    events = (
-        await session.scalars(
-            select(ReconciliationActorAttribution)
-            .where(ReconciliationActorAttribution.reconciliation_log_id == reconciliation_log_id)
-            .order_by(ReconciliationActorAttribution.sequence.asc())
-            .execution_options(populate_existing=True)
+
+def _verify_actor_attribution_state(
+    log: Any,
+    reconciliation_log_id: str,
+    events: list[ReconciliationActorAttribution],
+    checkpoint: ReconciliationAttributionCheckpoint | None,
+    projection: tuple[str | None, datetime | None] | None,
+) -> ActorAttributionVerificationState:
+    def result(
+        status: str,
+        *,
+        tampered: bool,
+        reason: str | None = None,
+    ) -> ActorAttributionVerificationState:
+        return ActorAttributionVerificationState(
+            result=AttributionVerificationResult(
+                status=status,
+                reconciliation_log_id=reconciliation_log_id,
+                tampered=tampered,
+                event_count=len(events),
+                reason=reason,
+            ),
+            checkpoint=checkpoint,
+            latest_event=events[-1] if events else None,
         )
-    ).all()
-    checkpoint = await session.scalar(
-        select(ReconciliationAttributionCheckpoint).where(
-            ReconciliationAttributionCheckpoint.reconciliation_log_id == log.id
-        ).execution_options(populate_existing=True)
-    )
 
     has_human_state = (
-        row_value("human_action") is not None
-        or row_value("actor_id") is not None
-        or row_value("acted_at") is not None
+        _row_value(log, "human_action") is not None
+        or _row_value(log, "actor_id") is not None
+        or _row_value(log, "acted_at") is not None
     )
     if not events and checkpoint is None:
         if has_human_state:
-            return AttributionVerificationResult(
-                status="MISSING_CHECKPOINT",
-                reconciliation_log_id=reconciliation_log_id,
+            return result(
+                "MISSING_CHECKPOINT",
                 tampered=True,
-                event_count=0,
                 reason="human_attribution_state_exists_without_attribution_chain_or_checkpoint",
             )
-        return AttributionVerificationResult(
-            status="LEGACY_NO_ATTRIBUTION",
-            reconciliation_log_id=reconciliation_log_id,
-            tampered=False,
-            event_count=0,
-        )
+        return result("LEGACY_NO_ATTRIBUTION", tampered=False)
     if checkpoint is None:
-        return AttributionVerificationResult(
-            status="MISSING_CHECKPOINT",
-            reconciliation_log_id=reconciliation_log_id,
-            tampered=True,
-            event_count=len(events),
-            reason="attribution_events_exist_without_checkpoint",
-        )
-
+        return result("MISSING_CHECKPOINT", tampered=True, reason="attribution_events_exist_without_checkpoint")
     if checkpoint.event_count != len(events):
-        return AttributionVerificationResult(
-            status="TAMPERED",
-            reconciliation_log_id=reconciliation_log_id,
-            tampered=True,
-            event_count=len(events),
-            reason="checkpoint_event_count_mismatch",
-        )
-
-    if len(events) > 0 and events[-1].entry_hash != checkpoint.latest_entry_hash:
-        return AttributionVerificationResult(
-            status="TAMPERED",
-            reconciliation_log_id=reconciliation_log_id,
-            tampered=True,
-            event_count=len(events),
-            reason="checkpoint_chain_head_mismatch",
-        )
+        return result("TAMPERED", tampered=True, reason="checkpoint_event_count_mismatch")
+    if events and events[-1].entry_hash != checkpoint.latest_entry_hash:
+        return result("TAMPERED", tampered=True, reason="checkpoint_chain_head_mismatch")
 
     checkpoint_key = key_for_id(checkpoint.key_id)
     if checkpoint_key is None:
-        return AttributionVerificationResult(
-            status="KEY_UNAVAILABLE",
-            reconciliation_log_id=reconciliation_log_id,
+        return result(
+            "KEY_UNAVAILABLE",
             tampered=False,
-            event_count=len(events),
             reason=f"missing_verification_key:{checkpoint.key_id}",
         )
 
+    reconciliation_entry_hash = _row_value(log, "entry_hash")
     checkpoint_payload = {
         "kind": "reconciliation_actor_attribution_checkpoint",
         "version": ATTRIBUTION_HASH_VERSION,
@@ -310,50 +300,24 @@ async def verify_actor_attribution(
         "event_count": checkpoint.event_count,
         "latest_entry_hash": checkpoint.latest_entry_hash,
         "key_id": checkpoint.key_id,
-        "reconciliation_entry_hash": row_value("entry_hash"),
+        "reconciliation_entry_hash": reconciliation_entry_hash,
     }
     if not verify_attribution_payload(checkpoint_key, checkpoint_payload, checkpoint.entry_hash):
-        return AttributionVerificationResult(
-            status="TAMPERED",
-            reconciliation_log_id=reconciliation_log_id,
-            tampered=True,
-            event_count=len(events),
-            reason="checkpoint_hmac_mismatch",
-        )
-    if checkpoint.reconciliation_entry_hash != row_value("entry_hash"):
-        return AttributionVerificationResult(
-            status="TAMPERED",
-            reconciliation_log_id=reconciliation_log_id,
-            tampered=True,
-            event_count=len(events),
-            reason="reconciliation_entry_hash_mismatch",
-        )
+        return result("TAMPERED", tampered=True, reason="checkpoint_hmac_mismatch")
+    if checkpoint.reconciliation_entry_hash != reconciliation_entry_hash:
+        return result("TAMPERED", tampered=True, reason="reconciliation_entry_hash_mismatch")
 
     previous_hash = None
     for expected_sequence, event in enumerate(events, start=1):
         if event.sequence != expected_sequence:
-            return AttributionVerificationResult(
-                status="TAMPERED",
-                reconciliation_log_id=reconciliation_log_id,
-                tampered=True,
-                event_count=len(events),
-                reason="attribution_sequence_gap_or_reorder",
-            )
+            return result("TAMPERED", tampered=True, reason="attribution_sequence_gap_or_reorder")
         if event.previous_hash != previous_hash:
-            return AttributionVerificationResult(
-                status="TAMPERED",
-                reconciliation_log_id=reconciliation_log_id,
-                tampered=True,
-                event_count=len(events),
-                reason="attribution_chain_link_mismatch",
-            )
+            return result("TAMPERED", tampered=True, reason="attribution_chain_link_mismatch")
         event_key = key_for_id(event.key_id)
         if event_key is None:
-            return AttributionVerificationResult(
-                status="KEY_UNAVAILABLE",
-                reconciliation_log_id=reconciliation_log_id,
+            return result(
+                "KEY_UNAVAILABLE",
                 tampered=False,
-                event_count=len(events),
                 reason=f"missing_verification_key:{event.key_id}",
             )
         payload = {
@@ -369,47 +333,103 @@ async def verify_actor_attribution(
             "previous_hash": event.previous_hash,
         }
         if not verify_attribution_payload(event_key, payload, event.entry_hash):
-            return AttributionVerificationResult(
-                status="TAMPERED",
-                reconciliation_log_id=reconciliation_log_id,
-                tampered=True,
-                event_count=len(events),
-                reason="attribution_hmac_mismatch",
-            )
+            return result("TAMPERED", tampered=True, reason="attribution_hmac_mismatch")
         previous_hash = event.entry_hash
 
     latest = events[-1] if events else None
     if latest is not None:
-        projection = await session.execute(
-            select(ReconciliationLog.actor_id, ReconciliationLog.acted_at).where(
-                ReconciliationLog.id == reconciliation_log_id
-            )
-        )
-        stored_projection = projection.first()
-        if stored_projection is None:
-            return AttributionVerificationResult(
-                status="TAMPERED",
-                reconciliation_log_id=reconciliation_log_id,
-                tampered=True,
-                event_count=len(events),
-                reason="reconciliation_log_missing",
-            )
-        projected_actor_id, projected_acted_at = stored_projection
+        if projection is None:
+            return result("TAMPERED", tampered=True, reason="reconciliation_log_missing")
+        projected_actor_id, projected_acted_at = projection
         if (
             projected_actor_id != latest.actor_id
             or not isinstance(projected_acted_at, datetime)
             or _canon_datetime(projected_acted_at) != _canon_datetime(latest.acted_at)
         ):
-            return AttributionVerificationResult(
-                status="TAMPERED",
-                reconciliation_log_id=reconciliation_log_id,
-                tampered=True,
-                event_count=len(events),
-                reason="denormalized_actor_or_timestamp_mismatch",
+            return result("TAMPERED", tampered=True, reason="denormalized_actor_or_timestamp_mismatch")
+    return result("VALID", tampered=False)
+
+
+async def load_actor_attribution_states(
+    session: AsyncSession,
+    logs: Sequence[Any],
+) -> list[ActorAttributionVerificationState]:
+    """Verify attribution state with a fixed number of queries per bounded batch."""
+    states: list[ActorAttributionVerificationState] = []
+    for start in range(0, len(logs), ATTRIBUTION_VERIFY_BATCH_SIZE):
+        batch = logs[start : start + ATTRIBUTION_VERIFY_BATCH_SIZE]
+        log_ids = [str(_row_value(log, "id")) for log in batch]
+        events = (
+            await session.scalars(
+                select(ReconciliationActorAttribution)
+                .where(ReconciliationActorAttribution.reconciliation_log_id.in_(log_ids))
+                .order_by(
+                    ReconciliationActorAttribution.reconciliation_log_id,
+                    ReconciliationActorAttribution.sequence,
+                )
+                .execution_options(populate_existing=True)
             )
-    return AttributionVerificationResult(
-        status="VALID",
-        reconciliation_log_id=reconciliation_log_id,
-        tampered=False,
-        event_count=len(events),
-    )
+        ).all()
+        checkpoints = (
+            await session.scalars(
+                select(ReconciliationAttributionCheckpoint)
+                .where(ReconciliationAttributionCheckpoint.reconciliation_log_id.in_(log_ids))
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        projections = (
+            await session.execute(
+                select(ReconciliationLog.id, ReconciliationLog.actor_id, ReconciliationLog.acted_at).where(
+                    ReconciliationLog.id.in_(log_ids)
+                )
+            )
+        ).all()
+
+        events_by_log: dict[str, list[ReconciliationActorAttribution]] = defaultdict(list)
+        for event in events:
+            events_by_log[event.reconciliation_log_id].append(event)
+        checkpoints_by_log = {checkpoint.reconciliation_log_id: checkpoint for checkpoint in checkpoints}
+        projections_by_log = {row.id: (row.actor_id, row.acted_at) for row in projections}
+
+        states.extend(
+            _verify_actor_attribution_state(
+                log,
+                log_id,
+                events_by_log[log_id],
+                checkpoints_by_log.get(log_id),
+                projections_by_log.get(log_id),
+            )
+            for log, log_id in zip(batch, log_ids)
+        )
+    return states
+
+
+async def verify_actor_attribution_batch(
+    session: AsyncSession,
+    logs: Sequence[Any],
+) -> list[AttributionVerificationResult]:
+    return [state.result for state in await load_actor_attribution_states(session, logs)]
+
+
+async def iter_actor_attribution_verifications(
+    session: AsyncSession,
+    logs: AsyncIterator[Any],
+) -> AsyncIterator[AttributionVerificationResult]:
+    batch: list[Any] = []
+    async for log in logs:
+        batch.append(log)
+        if len(batch) == ATTRIBUTION_VERIFY_BATCH_SIZE:
+            for result in await verify_actor_attribution_batch(session, batch):
+                yield result
+            batch.clear()
+
+    if batch:
+        for result in await verify_actor_attribution_batch(session, batch):
+            yield result
+
+
+async def verify_actor_attribution(
+    session: AsyncSession,
+    log: ReconciliationLog,
+) -> AttributionVerificationResult:
+    return (await verify_actor_attribution_batch(session, [log]))[0]

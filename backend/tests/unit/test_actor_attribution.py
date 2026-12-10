@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 import app.core.database as database_module
@@ -15,6 +15,7 @@ from app.core.attribution import (
     require_current_signing_key,
     stable_idempotency_key,
     verify_actor_attribution,
+    verify_actor_attribution_batch,
 )
 from app.core.config import settings
 from app.core.database import Base
@@ -183,6 +184,59 @@ async def test_missing_historical_key_is_key_unavailable(db_session: AsyncSessio
 
 
 @pytest.mark.asyncio
+async def test_weak_historical_key_is_unavailable_for_verification(db_session: AsyncSession, monkeypatch):
+    monkeypatch.setattr(settings, "ATTRIBUTION_SIGNING_KEY_ID", "old-key")
+    monkeypatch.setattr(settings, "ATTRIBUTION_SIGNING_KEYRING_JSON", {"old-key": TEST_ATTRIBUTION_KEY})
+    log = await _create_log(db_session, "attribution-weak-historical-key")
+    await append_actor_attribution(
+        db_session,
+        log=log,
+        action="APPROVED",
+        actor_id="test:admin",
+        acted_at=datetime(2026, 11, 29, 12, 0, tzinfo=UTC),
+        idempotency_key=stable_idempotency_key("approve", {"reconciliation_log_id": log.id}),
+    )
+    monkeypatch.setattr(settings, "ATTRIBUTION_SIGNING_KEYRING_JSON", {"old-key": "w" * 31})
+
+    result = await verify_actor_attribution(db_session, log)
+    assert result.status == "KEY_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_batch_verification_uses_bounded_database_queries(db_session: AsyncSession, monkeypatch):
+    monkeypatch.setattr(settings, "ATTRIBUTION_SIGNING_KEY_ID", "primary")
+    monkeypatch.setattr(settings, "ATTRIBUTION_SIGNING_KEYRING_JSON", {"primary": TEST_ATTRIBUTION_KEY})
+    logs = [await _create_log(db_session, f"attribution-batch-{index}") for index in range(8)]
+    for log in logs:
+        await append_actor_attribution(
+            db_session,
+            log=log,
+            action="APPROVED",
+            actor_id="test:admin",
+            acted_at=datetime(2026, 11, 29, 12, 0, tzinfo=UTC),
+            idempotency_key=stable_idempotency_key("approve", {"reconciliation_log_id": log.id}),
+        )
+    await db_session.flush()
+
+    statements: list[str] = []
+    connection = db_session.get_bind()
+
+    def capture_statement(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(connection, "before_cursor_execute", capture_statement)
+    try:
+        results = await verify_actor_attribution_batch(db_session, logs)
+    finally:
+        event.remove(connection, "before_cursor_execute", capture_statement)
+
+    assert len(results) == len(logs)
+    assert all(result.status == "VALID" for result in results)
+    assert sum("FROM reconciliation_actor_attributions" in query for query in statements) == 1
+    assert sum("FROM reconciliation_attribution_checkpoints" in query for query in statements) == 1
+
+
+@pytest.mark.asyncio
 async def test_sqlite_mutation_session_starts_begin_immediate_before_read(monkeypatch):
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -194,6 +248,51 @@ async def test_sqlite_mutation_session_starts_begin_immediate_before_read(monkey
         assert result.scalar_one() == 1
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_postgres_mutation_session_uses_transaction_context_for_rollback(monkeypatch):
+    class TransactionContext:
+        rolled_back = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc_value, traceback):
+            self.rolled_back = exc_type is not None
+            return False
+
+    class SessionContext:
+        def __init__(self):
+            self.transaction = TransactionContext()
+            self.closed = False
+            self.rollback_calls = 0
+
+        def begin(self):
+            return self.transaction
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc_value, traceback):
+            self.closed = True
+            return False
+
+        async def rollback(self):
+            self.rollback_calls += 1
+
+    session = SessionContext()
+    monkeypatch.setattr(database_module, "db_url", "postgresql+asyncpg://db.example.test/recongrid")
+    monkeypatch.setattr(database_module, "async_session_factory", lambda: session)
+    dependency = database_module.get_mutation_db()
+
+    assert await dependency.__anext__() is session
+    with pytest.raises(RuntimeError, match="route failed"):
+        await dependency.athrow(RuntimeError("route failed"))
+
+    assert session.transaction.rolled_back
+    assert session.closed
+    assert session.rollback_calls == 0
 
 
 @pytest.mark.asyncio

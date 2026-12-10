@@ -97,20 +97,37 @@ All frontend API calls are routed to `http://localhost:8000/api/v1` via `fronten
 
 | Method | Endpoint | Description | Payload / Query Params | Response Type |
 |---|---|---|---|---|
-| `GET` | `/reconciliation/status` | Aggregated reconciliation stats | `batch_id?: string` | `ReconciliationStatus` |
-| `GET` | `/reconciliation/records` | Filtered reconciliation ledger records | `status?: string`, `diagnostic?: string`, `search?: string`, `limit?: number` | `ReconciliationRecordItem[]` |
-| `POST` | `/reconciliation/approve/{id}` | CA approve suggested match | None | `ReconciliationRecordItem` |
-| `POST` | `/reconciliation/deny/{id}` | CA deny suggestion → exception | None | `ReconciliationRecordItem` |
-| `POST` | `/reconciliation/batch-approve` | Bulk approve suggestions (confidence ≥ 0.90) | None | `{ approved_count: number }` |
-| `POST` | `/reconciliation/resolve-conflict` | Resolve multi-candidate conflict | `{ record_id: string, chosen_settlement_id: string, note?: string }` | `{ status: string, resolved_record: ..., displaced_records: [...] }` |
-| `POST` | `/bank/upload` | Ingest bank statement CSV/PDF | `FormData` (`file`, `batch_id`, `password`) | `BankUploadResponse` |
-| `GET` | `/bank/password-hints` | Bank password formula cheat sheet | None | `BankPasswordHint[]` |
-| `POST` | `/razorpay/sync` | Trigger REST sync & auto-matching | `count?: number` | `RazorpaySyncResponse` |
-| `POST` | `/demo/seed` | Seed 60 golden test records | `count?: number` | `SeedDemoResponse` |
-| `POST` | `/qa/ask` | Ask Q&A agent with numeric guardrail | `{ query: string, context_record_id?: string, history?: [...] }` | `QaAskResponse` |
-| `GET` | `/qa/history` | Audit log of past Q&A queries | `limit?: number` | `QaHistoryItem[]` |
-| `GET` | `/reconciliation/export/csv` | Download complete CA audit CSV | `batch_id?: string` | Direct CSV File Download |
-| `GET` | `/reconciliation/export/text` | Download summary text scorecard | `batch_id?: string` | Plaintext Report |
+| `GET` | `/reconciliation/{batch_id}/status` | Aggregated reconciliation stats | Path: `batch_id` | `ApiResponse[ReconciliationStatusResponse]` |
+| `GET` | `/reconciliation/{batch_id}/scorecard` | Tiered audit metrics and exception list | Path: `batch_id` | `ApiResponse[ScorecardResponse]` |
+| `GET` | `/reconciliation/{batch_id}/waterfall` | Full-batch fee, GST, TDS and refund waterfall against net bank inflow | Path: `batch_id` | `ApiResponse[FeeWaterfallResponse]` |
+| `GET` | `/reconciliation/{batch_id}/records` | Filtered, paginated ledger records | Path: `batch_id`; query: `status`, `q`, `page`, `page_size`, `cursor`, `limit`, `diagnostic`, `sort`, `direction`, `anchor_id`, `settlement_id`, `from_date`, `to_date`, `waterfall_stage` | `ApiResponse[ReconciliationRecordListResponse]` |
+| `POST` | `/reconciliation/records/{record_id}/approve` | Approve a suggested match | Body: `ActionRequest` (optional note) | `ApiResponse[ReconciliationRecordItem]` |
+| `POST` | `/reconciliation/records/{record_id}/deny` | Move suggestion to exception | Body: `ActionRequest` (optional note) | `ApiResponse[ReconciliationRecordItem]` |
+| `POST` | `/reconciliation/records/{record_id}/revert` | Revert human approval or denial | Body: `ActionRequest` (optional note) | `ApiResponse[ReconciliationRecordItem]` |
+| `POST` | `/reconciliation/records/{record_id}/resolve-conflict` | Resolve or dismiss a multi-candidate conflict | Body: `ConflictResolveRequest` (`chosen_settlement_id`, optional `note`) | `ApiResponse[ReconciliationRecordItem]` |
+| `POST` | `/reconciliation/{batch_id}/batch-approve` | Approve high-confidence suggestions | Body: `BatchApproveRequest` (`min_confidence`) | `ApiResponse[BatchApproveResponse]` |
+| `GET` | `/reconciliation/{batch_id}/lock` | Read the sign-off record for a locked batch or its live pre-flight checklist | Path: `batch_id` | `ApiResponse[BatchLockStatus]` |
+| `POST` | `/reconciliation/{batch_id}/lock` | Lock and sign off the batch; pre-flight failures return `422`, already locked batches return `409`, and locked batches return `423` on approve, deny, revert, resolve-conflict, batch-approve, and uploads | Body: `LockBatchRequest` (`locked_by`, optional `lock_note`) | `ApiResponse[BatchLockStatus]` |
+| `GET` | `/reconciliation/{batch_id}/export` | Download complete audit ledger | Path: `batch_id` | CSV file |
+| `GET` | `/reconciliation/{batch_id}/export-xlsx` | Download styled workbook | Path: `batch_id` | XLSX file |
+| `GET` | `/reconciliation/{batch_id}/export-tally-xml` | Download Tally journal vouchers | Path: `batch_id`; query: `bank_ledger`, `charges_ledger`, `gst_ledger`, `clearing_ledger` | XML file |
+| `GET` | `/reconciliation/{batch_id}/tax-schedule` | Batch TDS and GST schedule | Path: `batch_id`; query: `intra_state` | `ApiResponse` containing tax schedule |
+| `GET` | `/reconciliation/{batch_id}/tax-schedule/export` | Download tax schedule with attestation | Path: `batch_id`; query: `intra_state` | CSV file |
+| `GET` | `/reconciliation/{batch_id}/scorecard/export` | Download formal audit scorecard | Path: `batch_id` | Plaintext report |
+| `GET` | `/reconciliation/{batch_id}/verify-audit-chain` | Verify batch audit chain | Path: `batch_id` | `ApiResponse` containing verification result |
+| `GET` | `/reconciliation/{batch_id}/audit-certificate` | Download JSON audit certificate | Path: `batch_id` | JSON file |
+| `POST` | `/bank/upload` | Upload and ingest bank statement | Form: `file`, `batch_id`, optional `password`, optional `column_mappings` | `ApiResponse[BankUploadResponse]` |
+| `GET` | `/bank/password-hints` | Return bank PDF password guidance | None | `ApiResponse[list[dict]]` |
+| `GET` | `/bank/transactions` | List bank transaction rows for a batch | Query: `batch_id` (defaults to `default`) | `ApiResponse[list[BankTransactionResponse]]` |
+| `POST` | `/razorpay/sync` | Fetch gateway settlements and reconcile | JSON body: `count`; query: `batch_id` (defaults to `default`) | `ApiResponse[RazorpaySyncResponse]` |
+| `GET` | `/razorpay/settlements` | List all stored settlements | None | `ApiResponse[list[RazorpaySettlementResponse]]` |
+| `POST` | `/webhooks/razorpay` | Receive signed Razorpay webhook | Razorpay event JSON; `X-Razorpay-Signature` header | `ApiResponse[WebhookAckResponse]` |
+| `GET` | `/webhooks/recent` | List recent deliveries | Query limit | `ApiResponse[list[WebhookEventItem]]` |
+| `GET` | `/webhooks/health` | Report gateway delivery health | None | `ApiResponse[WebhookHealth]` |
+| `POST` | `/qa/ask` | Ask the settlement Q&A agent | `QaAskRequest` | `ApiResponse[QaAskResponse]` |
+| `GET` | `/qa/history` | List prior Q&A interactions | Query limit | `ApiResponse[list[QaHistoryItem]]` |
+| `POST` | `/demo/seed` | Seed synthetic demo transactions (demo mode required) | Query `count`, `batch_id` | `ApiResponse[dict]` |
+| `POST` | `/demo/reset` | Clear demo transactions (demo mode required) | Query `batch_id` | `ApiResponse[dict]` |
 | `GET` | `/demo/sample-statement` | Download sample bank statement | `bank: HDFC \| ICICI \| SBI` | CSV File Download |
 
 ---
@@ -131,14 +148,14 @@ sequenceDiagram
     API->>Engine: Parse rows, match against settlements
     Engine->>DB: Bulk append ReconciliationLogs (superseding prior)
     API-->>UI: Return match counts & status
-    UI->>API: GET /reconciliation/status & GET /reconciliation/records
+    UI->>API: GET /reconciliation/{batch_id}/status & GET /reconciliation/{batch_id}/records
     API-->>UI: Return fresh records & metrics
     UI-->>CA: Render updated ledger, KPIs & Trial Balance
     
     opt Suggested Match Approval
         CA->>UI: Click Approve (single or batch)
-        UI->>API: POST /reconciliation/approve/{id} or /batch-approve
-        API->>DB: Update record to MATCHED (human_action='APPROVED')
+        UI->>API: POST /reconciliation/records/{record_id}/approve or /reconciliation/{batch_id}/batch-approve
+        API->>DB: Append successor row with MATCHED status (human_action='APPROVED'); preserve prior row
         API-->>UI: Updated record
         UI-->>CA: Reflect updated match rate %
     end

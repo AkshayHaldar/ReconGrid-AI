@@ -10,14 +10,13 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.attribution import verify_actor_attribution
-from app.core.config import settings
+from app.core.attribution import load_actor_attribution_states
+from app.core.config import is_strong_signing_key, settings
 from app.models.reconciliation_actor_attribution import (
     ReconciliationActorAttribution,
-    ReconciliationAttributionCheckpoint,
 )
 from app.models.reconciliation_log import ReconciliationLog
 from app.repositories.reconciliation_repo import ReconciliationRepository
@@ -27,6 +26,7 @@ ARCHIVE_SCHEMA = "recongrid.actor-attribution-checkpoints.v1"
 ARCHIVE_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=2.0)
 MAX_ARCHIVE_CHECKPOINTS = 100_000
 MAX_ARCHIVE_PAYLOAD_BYTES = 8 * 1024 * 1024
+ARCHIVE_COMPARE_QUERY_CHUNK_SIZE = 400
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -91,14 +91,13 @@ def _archive_configuration() -> tuple[str, str, str, str, dict[str, str]]:
     key_id = settings.ATTRIBUTION_ARCHIVE_SIGNING_KEY_ID
     ring = dict(settings.ATTRIBUTION_ARCHIVE_SIGNING_KEYRING_JSON)
     key = ring.get(key_id)
-    if (
-        not key
-        or len(key.encode("utf-8")) < 32
-        or not key.isascii()
-        or not key.isprintable()
-        or any(char.isspace() for char in key)
-    ):
+    if not key or not is_strong_signing_key(key):
         raise ArchiveNotConfiguredError("Current external archive signing key is not configured.")
+    if any(
+        not is_strong_signing_key(candidate)
+        for candidate in (*ring.values(), *settings.ATTRIBUTION_SIGNING_KEYRING_JSON.values())
+    ):
+        raise ArchiveNotConfiguredError("External attribution and archive signing keyrings contain a weak key.")
     all_signing_keys = set(ring.values()) | set(settings.ATTRIBUTION_SIGNING_KEYRING_JSON.values())
     if settings.AUDIT_SIGNING_KEY:
         all_signing_keys.add(settings.AUDIT_SIGNING_KEY)
@@ -134,7 +133,7 @@ def _verify_envelope(value: Any, keyring: dict[str, str], expected_batch_id: str
         raise ArchiveUnverifiableError("Archive readback payload does not match the requested batch.")
     key_id = value["key_id"]
     key = keyring.get(key_id) if isinstance(key_id, str) else None
-    if key is None:
+    if key is None or not is_strong_signing_key(key):
         raise ArchiveUnverifiableError("Archive readback signing key is unavailable.")
     unsigned = {key: value[key] for key in ("schema", "export_id", "key_id", "payload")}
     expected_id = hashlib.sha256(
@@ -164,11 +163,13 @@ async def _local_snapshot(
             select(ReconciliationLog)
             .where(ReconciliationLog.batch_id == batch_id)
             .order_by(ReconciliationLog.created_at, ReconciliationLog.id)
+            .execution_options(populate_existing=True)
         )
     ).all()
     checkpoints: list[dict[str, Any]] = []
-    for log in logs:
-        verification = await verify_actor_attribution(session, log)
+    attribution_states = await load_actor_attribution_states(session, logs)
+    for log, state in zip(logs, attribution_states):
+        verification = state.result
         if verification.status == "LEGACY_NO_ATTRIBUTION":
             continue
         if verification.status != "VALID":
@@ -177,17 +178,8 @@ async def _local_snapshot(
                 raise LocalAttributionIntegrityError(
                     f"Attribution chain for reconciliation log {log.id} is not locally verifiable."
                 )
-        checkpoint = await session.scalar(
-            select(ReconciliationAttributionCheckpoint).where(
-                ReconciliationAttributionCheckpoint.reconciliation_log_id == log.id
-            )
-        )
-        latest_event = await session.scalar(
-            select(ReconciliationActorAttribution)
-            .where(ReconciliationActorAttribution.reconciliation_log_id == log.id)
-            .order_by(ReconciliationActorAttribution.sequence.desc())
-            .limit(1)
-        )
+        checkpoint = state.checkpoint
+        latest_event = state.latest_event
         if checkpoint is None or latest_event is None:
             local_integrity_valid = False
             if require_verified:
@@ -417,24 +409,42 @@ async def _compare_snapshots(
     archived_entries = {item["reconciliation_log_id"]: item for item in archived["checkpoints"]}
 
     stale = False
+    archived_heads_to_verify: list[tuple[str, int, str]] = []
     for log_id, old_entry in archived_entries.items():
         current_entry = current_entries.get(log_id)
         if current_entry is None or old_entry["event_count"] > current_entry["event_count"]:
             return "TAMPERED"
-        archived_head_at_sequence = await session.scalar(
-            select(ReconciliationActorAttribution.entry_hash).where(
-                ReconciliationActorAttribution.reconciliation_log_id == log_id,
-                ReconciliationActorAttribution.sequence == old_entry["event_count"],
-            )
-        )
-        if archived_head_at_sequence != old_entry["latest_entry_hash"]:
-            return "TAMPERED"
+        archived_heads_to_verify.append((log_id, old_entry["event_count"], old_entry["latest_entry_hash"]))
         if old_entry["event_count"] < current_entry["event_count"]:
             stale = True
         elif (
             old_entry["latest_entry_hash"] != current_entry["latest_entry_hash"]
             or old_entry["reconciliation_entry_hash"] != current_entry["reconciliation_entry_hash"]
         ):
+            return "TAMPERED"
+
+    archived_heads: dict[tuple[str, int], str] = {}
+    for start in range(0, len(archived_heads_to_verify), ARCHIVE_COMPARE_QUERY_CHUNK_SIZE):
+        batch = archived_heads_to_verify[start : start + ARCHIVE_COMPARE_QUERY_CHUNK_SIZE]
+        pairs = [(log_id, sequence) for log_id, sequence, _ in batch]
+        rows = await session.execute(
+            select(
+                ReconciliationActorAttribution.reconciliation_log_id,
+                ReconciliationActorAttribution.sequence,
+                ReconciliationActorAttribution.entry_hash,
+            ).where(
+                tuple_(
+                    ReconciliationActorAttribution.reconciliation_log_id,
+                    ReconciliationActorAttribution.sequence,
+                ).in_(pairs)
+            )
+        )
+        archived_heads.update(
+            ((row.reconciliation_log_id, row.sequence), row.entry_hash)
+            for row in rows
+        )
+    for log_id, sequence, expected_hash in archived_heads_to_verify:
+        if archived_heads.get((log_id, sequence)) != expected_hash:
             return "TAMPERED"
     if set(current_entries) - set(archived_entries):
         stale = True

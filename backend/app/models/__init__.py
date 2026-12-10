@@ -8,7 +8,7 @@ from app.models.reconciliation_actor_attribution import (
     ReconciliationActorAttribution,
     ReconciliationAttributionCheckpoint,
 )
-from app.models.reconciliation_log import ReconciliationLog
+from app.models.reconciliation_log import ReconciliationBatch, ReconciliationLog
 from app.models.webhook_event import ProcessedWebhookEvent
 
 __all__ = [
@@ -17,6 +17,7 @@ __all__ = [
     "QaInteractionLog",
     "RazorpayRefund",
     "RazorpaySettlement",
+    "ReconciliationBatch",
     "ReconciliationLog",
     "ReconciliationActorAttribution",
     "ReconciliationAttributionCheckpoint",

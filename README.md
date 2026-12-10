@@ -142,9 +142,9 @@ Bank Statements (CSV / PDF)             Razorpay Gateway (API / Webhooks)
 Users can ask questions like:
 > *"Why did order #4521 settle with a ₹23.60 difference?"*
 
-- The backend fetches the pre-computed audit record from PostgreSQL/SQLite.
-- An LLM (via NVIDIA NIM / LLaMA 3.3 70B) generates a plain-English explanation.
-- An anti-hallucination regex guardrail checks all numbers in the LLM response against the DB record. If any number was invented, the LLM response is discarded and replaced with raw database facts.
+- **Deterministic Context & Bounded Memory:** Follow-up questions anchor to the active `context_record_id` (or scan prior turns for UTR/Settlement IDs) and fetch live pre-computed audit records from PostgreSQL/SQLite. Only the last 6 conversation turns (`history[-6:]`) are sent to the LLM for phrasing continuity—financial facts are never retrieved from chat memory.
+- **Anti-Hallucination Guardrail:** `app/services/guardrail.py` checks every number in the LLM response against the database record. If any number is invented or altered, the LLM response is discarded and replaced with deterministic database facts.
+- **Append-Only Audit Trail:** Every query, raw LLM output, final answer, and guardrail status is persisted to `qa_interaction_logs` (`GET /api/v1/qa/history`) for compliance auditing.
 
 ---
 
@@ -365,7 +365,7 @@ curl -X GET "http://localhost:8000/api/v1/reconciliation/default/export" \
 
 ## API Endpoints
 
-All routes are under `/api/v1`:
+Application API routes are under `/api/v1`; `/health` and `/metrics` are root-level operational endpoints.
 
 | Method | Endpoint | Description |
 |---|---|---|
@@ -377,17 +377,34 @@ All routes are under `/api/v1`:
 | `POST` | `/webhooks/razorpay` | Ingest real-time webhooks (HMAC-SHA256 verified) |
 | `GET` | `/webhooks/recent` | Last 15 webhook deliveries with signature and ingestion status (including rejected ones) |
 | `GET` | `/webhooks/health` | Gateway pulse: `live`, `idle` (nothing in 24h) or `warning` (latest delivery rejected) |
+| `POST` | `/demo/seed` | Seed synthetic test transactions (demo mode required) |
+| `POST` | `/demo/reset` | Clear synthetic test data (demo mode required) |
+| `GET` | `/demo/sample-statement` | Download a sample bank statement |
 | `GET` | `/reconciliation/{batch_id}/status` | Summary metrics (match rate, ₹ reconciled) |
-| `GET` | `/reconciliation/{batch_id}/scorecard` | Audit scorecard with separate Tier 0/1/1.5/2/3 breakdown |
-| `GET` | `/reconciliation/{batch_id}/records` | Paginated records filtered by status or diagnostic code |
-| `POST` | `/reconciliation/records/{id}/approve` | Approve a suggested match |
-| `POST` | `/reconciliation/records/{id}/deny` | Move suggested match to unresolved exception |
-| `POST` | `/reconciliation/records/{id}/resolve-conflict` | Assign settlement and displace competing rows |
+| `GET` | `/reconciliation/{batch_id}/scorecard` | Audit scorecard with tier breakdown and exceptions |
+| `GET` | `/reconciliation/{batch_id}/waterfall` | Full-batch fee, GST, TDS and refund waterfall against net bank inflow |
+| `GET` | `/reconciliation/{batch_id}/records` | Filtered, paginated records (status, search, dates, diagnostic, sorting, `waterfall_stage`) |
+| `POST` | `/reconciliation/records/{record_id}/approve` | Approve a suggested match |
+| `POST` | `/reconciliation/records/{record_id}/deny` | Move suggested match to unresolved exception |
+| `POST` | `/reconciliation/records/{record_id}/revert` | Revert a human approval or denial |
+| `POST` | `/reconciliation/records/{record_id}/resolve-conflict` | Assign settlement or dismiss a conflict |
+| `POST` | `/reconciliation/{batch_id}/batch-approve` | Approve high-confidence suggestions (`min_confidence` body parameter) |
+| `GET` | `/reconciliation/{batch_id}/lock` | Read the sign-off record for a locked batch or its live pre-flight checklist |
+| `POST` | `/reconciliation/{batch_id}/lock` | Lock and sign off the batch; pre-flight failures return `422`, and an already locked batch returns `409` |
 | `GET` | `/reconciliation/{batch_id}/export` | Export audit ledger as CSV |
+| `GET` | `/reconciliation/{batch_id}/export-xlsx` | Export styled reconciliation workbook |
+| `GET` | `/reconciliation/{batch_id}/export-tally-xml` | Export matched settlements as Tally Prime XML vouchers |
+| `GET` | `/reconciliation/{batch_id}/tax-schedule` | View TDS and GST tax schedule (`intra_state` query parameter) |
+| `GET` | `/reconciliation/{batch_id}/tax-schedule/export` | Export tax schedule CSV |
+| `GET` | `/reconciliation/{batch_id}/scorecard/export` | Export formal text audit scorecard |
+| `GET` | `/reconciliation/{batch_id}/verify-audit-chain` | Verify batch audit-chain integrity |
+| `GET` | `/reconciliation/{batch_id}/audit-certificate` | Download batch JSON audit certificate |
 | `POST` | `/qa/ask` | Ask question to the Settlement Q&A Agent |
-| `GET` | `/qa/history` | View Q&A query history |
+| `GET` | `/qa/history` | View append-only Q&A audit log |
 | `POST` | `/demo/seed` | Seed test batch |
 | `POST` | `/demo/reset` | Clear test records |
+| `GET` | `/health` | Root-level service health check |
+| `GET` | `/metrics` | Root-level Prometheus metrics; open by default unless `METRICS_BEARER_TOKEN` is set, then accessible with the bearer token or from an internal IP |
 
 ---
 

@@ -1,6 +1,6 @@
 """Reconciliation repository layer for immutable logs and ledger queries."""
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -18,7 +18,7 @@ from app.core.attribution import (
 )
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
-from app.models.reconciliation_log import ReconciliationLog, audit_columns
+from app.models.reconciliation_log import ReconciliationBatch, ReconciliationLog, audit_columns
 from app.utils.ledger_cursor import decode_cursor, encode_cursor, query_scope
 from app.utils.money import to_decimal
 
@@ -78,6 +78,20 @@ class ReconciliationRepository:
         await self.session.execute(stmt)
         await self.session.flush()
 
+    async def get_batch(self, batch_id: str) -> ReconciliationBatch | None:
+        """Period-close metadata for a batch, or None when it was never signed off."""
+        result = await self.session.execute(select(ReconciliationBatch).where(ReconciliationBatch.batch_id == batch_id))
+        return result.scalar_one_or_none()
+
+    async def get_locked_batch(self, batch_id: str) -> ReconciliationBatch | None:
+        """The batch row if (and only if) the batch is locked."""
+        batch = await self.get_batch(batch_id)
+        return batch if batch is not None and batch.is_locked else None
+
+    async def get_batch_id_for_log(self, log_id: str) -> str | None:
+        result = await self.session.execute(select(ReconciliationLog.batch_id).where(ReconciliationLog.id == log_id))
+        return result.scalar_one_or_none()
+
     async def get_by_id(self, log_id: str) -> ReconciliationLog | None:
         stmt = (
             select(ReconciliationLog)
@@ -99,7 +113,8 @@ class ReconciliationRepository:
             )
 
     async def append_decisions(
-        self, transitions: Sequence[tuple[ReconciliationLog, dict[str, object]]],
+        self,
+        transitions: Sequence[tuple[ReconciliationLog, dict[str, object]]],
     ) -> list[ReconciliationLog]:
         """Supersede parents, then append their successors in the same transaction."""
         replacements: dict[str, dict[str, object]] = {}
@@ -134,19 +149,24 @@ class ReconciliationRepository:
             }
         return await self.add_logs_bulk([replacements[current.id] for current, _ in transitions])
 
-    async def has_other_settlement_claim(self, current: ReconciliationLog, settlement_id: str, *, include_suggestions: bool) -> bool:
+    async def has_other_settlement_claim(
+        self, current: ReconciliationLog, settlement_id: str, *, include_suggestions: bool
+    ) -> bool:
         statuses = ("MATCHED", "SUGGESTED") if include_suggestions else ("MATCHED",)
-        return await self.session.scalar(
-            select(ReconciliationLog.id)
-            .where(
-                ReconciliationLog.batch_id == current.batch_id,
-                ReconciliationLog.rzp_settlement_id == settlement_id,
-                ReconciliationLog.superseded.is_(False),
-                ReconciliationLog.match_status.in_(statuses),
-                ReconciliationLog.id != current.id,
+        return (
+            await self.session.scalar(
+                select(ReconciliationLog.id)
+                .where(
+                    ReconciliationLog.batch_id == current.batch_id,
+                    ReconciliationLog.rzp_settlement_id == settlement_id,
+                    ReconciliationLog.superseded.is_(False),
+                    ReconciliationLog.match_status.in_(statuses),
+                    ReconciliationLog.id != current.id,
+                )
+                .limit(1)
             )
-            .limit(1)
-        ) is not None
+            is not None
+        )
 
     async def batch_approve_suggestions(
         self,
@@ -171,15 +191,12 @@ class ReconciliationRepository:
             .group_by(ReconciliationLog.rzp_settlement_id)
             .having(func.count() > 1)
         )
-        stmt = (
-            select(ReconciliationLog)
-            .where(
-                ReconciliationLog.batch_id == batch_id,
-                ReconciliationLog.match_status == "SUGGESTED",
-                ReconciliationLog.confidence_score >= min_confidence,
-                ReconciliationLog.superseded.is_(False),
-                or_(ReconciliationLog.rzp_settlement_id.is_(None), ReconciliationLog.rzp_settlement_id.not_in(competing)),
-            )
+        stmt = select(ReconciliationLog).where(
+            ReconciliationLog.batch_id == batch_id,
+            ReconciliationLog.match_status == "SUGGESTED",
+            ReconciliationLog.confidence_score >= min_confidence,
+            ReconciliationLog.superseded.is_(False),
+            or_(ReconciliationLog.rzp_settlement_id.is_(None), ReconciliationLog.rzp_settlement_id.not_in(competing)),
         )
         candidates = (await self.session.scalars(stmt)).all()
         transitions = [
@@ -297,9 +314,12 @@ class ReconciliationRepository:
         page_size: int = 100,
         from_date: str | None = None,
         to_date: str | None = None,
+        settlement_ids: Collection[str] | None = None,
     ) -> tuple[Sequence[ReconciliationLog], int]:
         """Queries active (non-superseded) logs with filters, search, and pagination."""
-        base_query = self._filtered_logs(batch_id, status_filter, search, from_date=from_date, to_date=to_date)
+        base_query = self._filtered_logs(
+            batch_id, status_filter, search, from_date=from_date, to_date=to_date, settlement_ids=settlement_ids
+        )
 
         # Count query
         count_stmt = select(func.count()).select_from(base_query.subquery())
@@ -350,6 +370,7 @@ class ReconciliationRepository:
         settlement_id="",
         from_date=None,
         to_date=None,
+        settlement_ids: Collection[str] | None = None,
     ):
         base_query = (
             select(ReconciliationLog)
@@ -382,6 +403,9 @@ class ReconciliationRepository:
             base_query = base_query.where(ReconciliationLog.diagnostic_type == diagnostic)
         if settlement_id:
             base_query = base_query.where(ReconciliationLog.rzp_settlement_id == settlement_id)
+        if settlement_ids is not None:
+            # Rows linked to any of these settlements (a waterfall card); an empty set matches nothing.
+            base_query = base_query.where(ReconciliationLog.rzp_settlement_id.in_(sorted(settlement_ids)))
         if from_date and from_date.strip():
             try:
                 ist = ZoneInfo("Asia/Kolkata")
@@ -416,6 +440,8 @@ class ReconciliationRepository:
         settlement_id="",
         from_date=None,
         to_date=None,
+        waterfall_stage="",
+        stage_settlement_ids: Collection[str] | None = None,
     ):
         columns = {
             "date": BankTransaction.date,
@@ -428,7 +454,9 @@ class ReconciliationRepository:
             raise ValueError("Invalid pagination sort, direction or limit")
         if cursor and anchor_id:
             raise ValueError("Use either cursor or anchor_id, not both")
-        base = self._filtered_logs(batch_id, status_filter, search, diagnostic, settlement_id, from_date, to_date)
+        base = self._filtered_logs(
+            batch_id, status_filter, search, diagnostic, settlement_id, from_date, to_date, stage_settlement_ids
+        )
         scope = query_scope(
             batch_id,
             status_filter.upper(),
@@ -439,6 +467,7 @@ class ReconciliationRepository:
             settlement_id,
             from_date or "",
             to_date or "",
+            waterfall_stage,
         )
         column = columns[sort]
         position = decode_cursor(cursor, scope, sort) if cursor else None

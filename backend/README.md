@@ -68,7 +68,7 @@ backend/
 ├── scripts/                # Benchmarking and synthetic data generators
 │   ├── benchmark_throughput.py
 │   ├── generate_scorecard_report.py
-│   └── seed_demo_data.py
+│   └── seed_test_transactions.py
 ├── tests/                  # Test suites
 │   ├── integration/        # Synthetic batch, messy fixtures, and end-to-end flows
 │   └── unit/               # Float rejection, schema validation, parser tests
@@ -127,7 +127,7 @@ Open **[http://localhost:8000/docs](http://localhost:8000/docs)** for interactiv
 
 ### API Authentication
 
-Every `/api/v1/*` endpoint requires a bearer token except `POST /api/v1/webhooks/razorpay`, which remains protected by Razorpay HMAC signature verification. Configure per-user credentials through `API_CREDENTIALS_JSON`; each entry contains a SHA-256 digest, a stable user ID, and one of `ADMIN`, `CA_REVIEWER`, or `READ_ONLY_AUDITOR`:
+Every `/api/v1/*` endpoint requires a bearer token except `POST /api/v1/webhooks/razorpay`, which remains protected by Razorpay HMAC signature verification. Configure per-user credentials through `API_CREDENTIALS_JSON`; each entry contains a SHA-256 digest, a stable user ID (trimmed and limited to 255 characters), and one of `ADMIN`, `CA_REVIEWER`, or `READ_ONLY_AUDITOR`:
 
 ```text
 API_CREDENTIALS_JSON=[{"token_sha256":"<64-character-sha256-digest>","user_id":"org:user-id","role":"CA_REVIEWER"}]
@@ -143,11 +143,11 @@ python scripts/provision_api_token.py --user-id org:service-user --role CA_REVIE
 
 The command prints a plaintext token and its SHA-256 configuration digest. Copy the plaintext token immediately to an operator-managed secret store. **The plaintext token cannot be recovered from the digest**, and the provisioning command must not be used to copy or persist plaintext tokens into application logs or repository files. A 64-character digest alone does not prove how the original token was generated; existing credentials remain backward-compatible, but weak or legacy credentials should be rotated by provisioning a new token and replacing its digest.
 
-For local development only, an explicit loopback-only bypass can be enabled with `ENV=development`, `AUTH_DEV_BYPASS=true`, `AUTH_DEV_USER_ID=<local-id>`, and `AUTH_DEV_ROLE=<role>`. The bypass is disabled by default, ignores forwarded-IP headers, and causes startup validation to fail outside development. Automated tests use configured test credentials rather than the bypass.
+For local development only, an explicit loopback-only bypass can be enabled with `ENV=development`, `AUTH_DEV_BYPASS=true`, `AUTH_DEV_USER_ID=<local-id>`, and `AUTH_DEV_ROLE=<role>`. The bypass is disabled by default, ignores forwarded-IP headers, and causes startup validation to fail outside development. Its trimmed user ID has the same 255-character maximum. Automated tests use configured test credentials rather than the bypass.
 
 ### Actor-attribution integrity and external checkpoints
 
-Human reconciliation actions are recorded in a separate HMAC-SHA-256 attribution chain. These events use `ATTRIBUTION_SIGNING_KEYRING_JSON` and `ATTRIBUTION_SIGNING_KEY_ID`; the active attribution key must be different from `AUDIT_SIGNING_KEY`, which is reserved for audit certificates. Configure key IDs using letters, digits, `.`, `_`, or `-`. The active signing value must contain at least 32 bytes. Generate new values with a cryptographically secure random generator (for example, Python's `secrets.token_urlsafe(32)`) and store them in the deployment secret manager, not in this repository.
+Human reconciliation actions are recorded in a separate HMAC-SHA-256 attribution chain. These events use `ATTRIBUTION_SIGNING_KEYRING_JSON` and `ATTRIBUTION_SIGNING_KEY_ID`; every current and historical attribution or archive signing key must be a printable secret of at least 32 bytes. The active attribution key must be different from `AUDIT_SIGNING_KEY`, which is reserved for audit certificates. Configure key IDs using letters, digits, `.`, `_`, or `-`. Generate new values with a cryptographically secure random generator (for example, Python's `secrets.token_urlsafe(32)`) and store them in the deployment secret manager, not in this repository.
 
 If an earlier deployment used `AUDIT_SIGNING_KEYRING_JSON` for attribution, move those exact key IDs and values into `ATTRIBUTION_SIGNING_KEYRING_JSON` before upgrading. If it used `AUDIT_SIGNING_KEY` as the attribution HMAC key, retain that exact value in the attribution ring under the key ID recorded on those historical events, but configure a different current attribution key for new events. The legacy value is accepted only for verification; it is never selected as the active attribution key. This preserves existing event signatures without re-signing them.
 
