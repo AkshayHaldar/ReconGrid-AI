@@ -17,8 +17,9 @@ from app.core.config import settings
 from app.models.reconciliation_log import ReconciliationLog
 from app.utils.money import to_decimal
 
-# Regex to extract numeric tokens from natural language text (integers, floats, currency values)
-NUMERIC_TOKEN_REGEX = re.compile(r"\b(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\b")
+# Regex to extract numeric tokens from natural language text (integers, floats, currency values).
+# Handles Western (1,234,567.89) and Indian lakh/crore (1,00,000.00 / 1,42,85,900.00) comma grouping.
+NUMERIC_TOKEN_REGEX = re.compile(r"\b(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d+)(?:\.\d+)?\b")
 
 
 def extract_numeric_tokens(text: str) -> set[str]:
