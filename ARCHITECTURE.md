@@ -80,6 +80,20 @@ What it does:
 - **Paise to Rupee conversion:** Converts Razorpay integer paise amounts to `Decimal` rupees (`amount / Decimal(100)`).
 - **HMAC Webhook verification:** Validates `X-Razorpay-Signature` against the raw request body using constant-time `hmac.compare_digest` before parsing any JSON payload. Invalid signatures receive immediate HTTP 400 rejection.
 - **Event idempotency:** Enforces unique constraint on `event_id` to guarantee duplicate webhook deliveries have no side effects.
+- **Gateway adapter:** `RazorpayClient` implements the `GatewayAdapter` protocol (see below), so further gateways can plug into the same sync and webhook code.
+
+#### Gateway adapter — [`backend/app/services/gateway_adapter.py`](./backend/app/services/gateway_adapter.py)
+
+`GatewayAdapter` is the contract every payment gateway connector follows:
+
+| Member | Contract |
+|---|---|
+| `gateway_name` | Stable lowercase name stored on each settlement row (`razorpay`). |
+| `fetch_settlements(count_limit)` | Pulls payouts and returns `NormalizedSettlement` records. |
+| `verify_webhook(raw_body, signature)` | Constant-time signature check on the raw body, before any JSON is parsed. |
+| `parse_webhook_event(raw_body)` | Returns a `WebhookEvent` with a stable `event_id` (the idempotency key); raises `WebhookParseError` on a malformed body. |
+
+Rules shared by all adapters: amounts are `Decimal(18,2)` rupees quantized with `ROUND_HALF_UP` (`normalize_amount`; floats are refused), and the raw gateway payload is kept in `raw_payload` for the audit drawer. The `razorpay_settlements` table and `RazorpaySettlement` model keep their names; migration `0004` adds `gateway_name` (default `razorpay`) so existing rows stay valid. The `/api/v1/razorpay/*` routes and the refund retry behaviour are unchanged. Stripe, Cashfree, PayU and Pine Labs adapters are tracked as separate issues.
 
 ### 2.3 Multi-Tier Reconciliation Engine — [`backend/app/services/reconciliation.py`](./backend/app/services/reconciliation.py)
 
@@ -159,6 +173,7 @@ erDiagram
         uuid id PK
         string settlement_id UK
         numeric amount "Decimal(18,2)"
+        string gateway_name "default razorpay"
         string utr
         string status
         numeric fees "Decimal(18,2)"

@@ -1,8 +1,10 @@
 """Razorpay REST Client with cursor pagination, tenacity backoff, and idempotency."""
 
+import hashlib
+import json
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -20,13 +22,14 @@ from tenacity import (
 from app.core.config import settings
 from app.core.locks import lock_batch, lock_ledger_freeze
 from app.core.logging import logger
-from app.core.security import resolve_secret
+from app.core.security import resolve_secret, verify_razorpay_signature
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.repositories.bank_repo import BankRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.razorpay import RazorpayRefundPayload, RazorpaySyncResponse
 from app.services.batch_lock import BatchLockedError
+from app.services.gateway_adapter import GatewayAdapter, NormalizedSettlement, WebhookEvent, WebhookParseError
 from app.services.reconciliation import ReconciliationEngine
 from app.utils.money import paise_to_rupees
 
@@ -93,7 +96,29 @@ def _razorpay_month(timestamp: datetime) -> date:
     return timestamp.astimezone(ZoneInfo("Asia/Kolkata")).date().replace(day=1)
 
 
-class RazorpayClient:
+def _normalize_settlement(item: dict[str, Any]) -> NormalizedSettlement:
+    """Razorpay settlement entity (integer paise) to a normalized rupee record."""
+    amount_inr = paise_to_rupees(item.get("amount", 0))
+    fees_inr = paise_to_rupees(item.get("fees", 0))
+    tax_inr = paise_to_rupees(item.get("tax", 0))
+    created_ts = item.get("created_at")
+    return NormalizedSettlement(
+        gateway_name=RazorpayClient.gateway_name,
+        settlement_id=cast(str, item.get("id")),
+        amount=amount_inr,
+        gross_amount=amount_inr + fees_inr + tax_inr,
+        fees=fees_inr,
+        tax=tax_inr,
+        utr=item.get("utr"),
+        status=item.get("status", "processed"),
+        settlement_created_at=datetime.fromtimestamp(created_ts, UTC) if created_ts else datetime.now(UTC),
+        raw_payload=item,
+    )
+
+
+class RazorpayClient(GatewayAdapter):
+    gateway_name = "razorpay"
+
     def __init__(self, session: AsyncSession):
         self.session = session
         self.settlement_repo = SettlementRepository(session)
@@ -342,6 +367,63 @@ class RazorpayClient:
             if settlement_id in known_payouts
         }
 
+    async def fetch_settlements(self, count_limit: int = 100) -> list[NormalizedSettlement]:
+        """Pull settlements from the Razorpay API as normalized records. Empty without live credentials."""
+        records: list[NormalizedSettlement] = []
+        # If dummy keys or test mode without live credentials, skip external API call and reconcile DB records
+        if not settings.RAZORPAY_KEY_ID or settings.RAZORPAY_KEY_ID.startswith("rzp_test_sample"):
+            return records
+        async with httpx.AsyncClient() as client:
+            skip = 0
+            page_size = min(count_limit, 100)
+            while True:
+                data = await self._fetch_settlements_page(client, count=page_size, skip=skip)
+                items = data.get("items", [])
+                if not items:
+                    break
+                records.extend(_normalize_settlement(item) for item in items)
+                if len(items) < page_size or len(records) >= count_limit:
+                    break
+                skip += len(items)
+        return records
+
+    def verify_webhook(self, raw_body: bytes, signature: str) -> bool:
+        """Check X-Razorpay-Signature (HMAC SHA-256 of the raw body) in constant time."""
+        return verify_razorpay_signature(raw_body, signature, resolve_secret(settings.RAZORPAY_WEBHOOK_SECRET))
+
+    def parse_webhook_event(self, raw_body: bytes) -> WebhookEvent:
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (ValueError, UnicodeError) as exc:
+            raise WebhookParseError("Webhook body is not valid JSON.") from exc
+        if not isinstance(payload, dict):
+            raise WebhookParseError("Webhook body must be an object.")
+        event_id = payload.get("id") or payload.get("event_id") or hashlib.sha256(raw_body).hexdigest()
+        event_type = payload.get("event", "unknown")
+        if not isinstance(event_id, str) or not isinstance(event_type, str):
+            raise WebhookParseError("Invalid webhook event metadata.")
+        body = payload.get("payload")
+        entity = body.get("settlement", {}).get("entity") if isinstance(body, dict) else None
+        settlement = None
+        if entity:
+            if not isinstance(entity, dict):
+                raise WebhookParseError("Settlement entity must be an object.")
+            settlement_id = entity.get("id")
+            if settlement_id is not None and (not isinstance(settlement_id, str) or len(settlement_id) > 64):
+                raise WebhookParseError("Invalid settlement ID.")
+            settlement = _normalize_settlement(
+                {**entity, "id": settlement_id or f"setl_{hashlib.sha256(event_id.encode()).hexdigest()[:59]}"}
+            )
+        elif event_type == "settlement.processed":
+            raise WebhookParseError("Settlement events require an entity.")
+        return WebhookEvent(
+            gateway_name=self.gateway_name,
+            event_id=event_id,
+            event_type=event_type,
+            settlement=settlement,
+            payload=payload,
+        )
+
     async def sync_settlements(
         self,
         count_limit: int = 100,
@@ -350,48 +432,8 @@ class RazorpayClient:
         """Pulls settlements from Razorpay API or test mode fixtures, upserts, and triggers reconciliation."""
         newly_inserted = 0
         updated_count = 0
-        total_fetched = 0
-        settlement_records: list[dict] = []
-
-        # If dummy keys or test mode without live credentials, skip external API call and reconcile DB records
-        if settings.RAZORPAY_KEY_ID and not settings.RAZORPAY_KEY_ID.startswith("rzp_test_sample"):
-            async with httpx.AsyncClient() as client:
-                skip = 0
-                page_size = min(count_limit, 100)
-                while True:
-                    data = await self._fetch_settlements_page(client, count=page_size, skip=skip)
-                    items = data.get("items", [])
-                    if not items:
-                        break
-
-                    for item in items:
-                        total_fetched += 1
-                        amount_inr = paise_to_rupees(item.get("amount", 0))
-                        fees_inr = paise_to_rupees(item.get("fees", 0))
-                        tax_inr = paise_to_rupees(item.get("tax", 0))
-                        gross_inr = amount_inr + fees_inr + tax_inr
-
-                        created_ts = item.get("created_at")
-                        dt = datetime.fromtimestamp(created_ts, UTC) if created_ts else datetime.now(UTC)
-
-                        settlement_records.append(
-                            {
-                                "settlement_id": item.get("id"),
-                                "amount": amount_inr,
-                                "gross_amount": gross_inr,
-                                "fees": fees_inr,
-                                "tax": tax_inr,
-                                "utr": item.get("utr"),
-                                "status": item.get("status", "processed"),
-                                "settlement_created_at": dt,
-                                "raw_payload": item,
-                                "is_test_mode": settings.IS_TEST_MODE,
-                            }
-                        )
-
-                    if len(items) < page_size or total_fetched >= count_limit:
-                        break
-                    skip += len(items)
+        settlement_records = await self.fetch_settlements(count_limit)
+        total_fetched = len(settlement_records)
 
         # The settlement fetch is done; serialize the upserts with other writers of the batch.
         # Freeze lock before batch lock, the same order as sign-off, so the two cannot deadlock.
@@ -399,8 +441,10 @@ class RazorpayClient:
         await lock_batch(self.session, batch_id)
 
         # Save to database
-        for s_data in settlement_records:
-            setl, created = await self.settlement_repo.upsert_settlement(s_data)
+        for settlement in settlement_records:
+            setl, created = await self.settlement_repo.upsert_settlement(
+                settlement.to_record(is_test_mode=settings.IS_TEST_MODE)
+            )
             if created:
                 newly_inserted += 1
             elif created is not None:
