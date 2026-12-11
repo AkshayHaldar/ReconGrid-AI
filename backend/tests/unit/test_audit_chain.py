@@ -603,18 +603,14 @@ def test_migration_backfills_existing_rows_into_a_valid_chain(tmp_path, monkeypa
     conn.close()
 
     conn = sqlite3.connect(db_file)
-    tables = {row[0] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'"
-    ).fetchall()}
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     assert "reconciliation_actor_attributions" in tables
     assert "reconciliation_attribution_checkpoints" in tables
     conn.close()
 
     command.downgrade(cfg, "0005_reconciliation_actor_attribution")
     conn = sqlite3.connect(db_file)
-    tables = {row[0] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'"
-    ).fetchall()}
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     assert "reconciliation_actor_attributions" not in tables
     assert "reconciliation_attribution_checkpoints" not in tables
     conn.close()

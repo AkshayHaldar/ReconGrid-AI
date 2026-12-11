@@ -12,4 +12,3 @@ def generate_api_token() -> str:
 def token_digest(token: str) -> str:
     """Return the SHA-256 digest configured by the API credential store."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
-

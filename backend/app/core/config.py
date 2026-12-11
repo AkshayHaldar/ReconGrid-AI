@@ -186,7 +186,9 @@ class Settings(BaseSettings):
             len(self.ATTRIBUTION_ARCHIVE_AUTH_TOKEN.encode("utf-8")) < 32
             or not _SECRET_VALUE_RE.fullmatch(self.ATTRIBUTION_ARCHIVE_AUTH_TOKEN)
         ):
-            raise ValueError("ATTRIBUTION_ARCHIVE_AUTH_TOKEN must be a printable bearer-safe secret of at least 32 bytes.")
+            raise ValueError(
+                "ATTRIBUTION_ARCHIVE_AUTH_TOKEN must be a printable bearer-safe secret of at least 32 bytes."
+            )
         self._validate_archive_destination()
 
         if self.ENV == "production":
@@ -250,7 +252,9 @@ class Settings(BaseSettings):
                 raise ValueError("ATTRIBUTION_ARCHIVE_URL must be an HTTPS origin without a path, query, or fragment.")
             if parsed.username is not None or parsed.password is not None:
                 raise ValueError("ATTRIBUTION_ARCHIVE_URL must not contain credentials.")
-        elif parsed.path or parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
+        elif (
+            parsed.path or parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None
+        ):
             raise ValueError("ATTRIBUTION_ARCHIVE_ALLOWED_HOSTS entries must be host names with optional ports.")
         hostname = parsed.hostname
         if not hostname:
@@ -272,10 +276,7 @@ class Settings(BaseSettings):
         if not self.ATTRIBUTION_ARCHIVE_URL:
             return
         destination = self._archive_authority(self.ATTRIBUTION_ARCHIVE_URL, is_url=True)
-        allowed = {
-            self._archive_authority(host, is_url=False)
-            for host in self.ATTRIBUTION_ARCHIVE_ALLOWED_HOSTS
-        }
+        allowed = {self._archive_authority(host, is_url=False) for host in self.ATTRIBUTION_ARCHIVE_ALLOWED_HOSTS}
         if destination not in allowed:
             raise ValueError("ATTRIBUTION_ARCHIVE_URL host must exactly match ATTRIBUTION_ARCHIVE_ALLOWED_HOSTS.")
         if not self.ATTRIBUTION_ARCHIVE_AUTH_TOKEN:

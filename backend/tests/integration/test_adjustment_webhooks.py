@@ -6,7 +6,7 @@ import json
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 
 from app.api.v1 import webhooks
 from app.core.config import settings
@@ -16,6 +16,7 @@ from app.models.razorpay_settlement import RazorpaySettlement
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.services.reconciliation import ReconciliationEngine
+from tests.api_client import authenticated_client
 
 NOW = datetime.now(UTC)
 
@@ -83,7 +84,7 @@ async def test_dispute_webhook_explains_a_short_payout_and_lists_it_on_the_recor
     await seed("96940.00")
     assert (await active_row()).match_status == "EXCEPTION"
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
             "/api/v1/webhooks/razorpay",
             **signed("evt_dispute", "payment.dispute.created", dispute_payload()),
@@ -103,7 +104,7 @@ async def test_dispute_without_a_known_payout_is_stored_and_leaves_the_ledger_al
     await seed("96940.00")
     before = await active_row()
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         await client.post(
             "/api/v1/webhooks/razorpay",
             **signed("evt_unlinked", "payment.dispute.created", dispute_payload(settlement_id=None)),
@@ -127,7 +128,7 @@ async def test_failed_settlement_turns_a_matched_credit_into_an_exception():
         "created_at": int(NOW.timestamp()),
     }
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
             "/api/v1/webhooks/razorpay",
             **signed("evt_failed", "settlement.failed", {"settlement": {"entity": entity}}),
@@ -140,7 +141,7 @@ async def test_failed_settlement_turns_a_matched_credit_into_an_exception():
 
 
 async def test_malformed_dispute_is_rejected():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
             "/api/v1/webhooks/razorpay",
             **signed("evt_bad", "payment.dispute.created", dispute_payload(amount="1000")),

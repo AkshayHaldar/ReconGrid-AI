@@ -224,6 +224,8 @@ uvicorn app.main:app --reload --port 8000
 
 Your interactive Swagger documentation will be live at: **[http://localhost:8000/docs](http://localhost:8000/docs)**.
 
+For the local frontend, API requests do not currently include a bearer token. To use the UI against a locally running backend, enable the documented development-only loopback bypass in `backend/.env` with `AUTH_DEV_BYPASS=true`, `AUTH_DEV_USER_ID=local:developer`, and `AUTH_DEV_ROLE=ADMIN`. Reconciliation actions also require a dedicated attribution signing key: generate a local value with `python -c "import secrets; print(secrets.token_urlsafe(32))"`, then configure `ATTRIBUTION_SIGNING_KEY_ID=local-primary` and `ATTRIBUTION_SIGNING_KEYRING_JSON={"local-primary":"<generated-value>"}` using the generated value. Keep this bypass and key local; production requires authenticated credentials and never accepts the development bypass.
+
 ---
 
 ### Step 3: Set Up the Frontend

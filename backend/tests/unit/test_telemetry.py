@@ -256,6 +256,16 @@ async def test_metrics_endpoint_bearer_token_protection():
             resp_wrong_token = await client.get("/metrics", headers={"Authorization": "Bearer wrong_token"})
             assert resp_wrong_token.status_code == 401
 
+            # Invalid non-ASCII and malformed credentials must remain ordinary unauthorized responses.
+            resp_non_ascii_token = await client.get(
+                "/metrics",
+                headers={"Authorization": b"Bearer invalid-\xe9"},
+            )
+            assert resp_non_ascii_token.status_code == 401
+
+            resp_malformed = await client.get("/metrics", headers={"Authorization": "Basic token"})
+            assert resp_malformed.status_code == 401
+
             # Valid token -> 200
             resp_valid_token = await client.get(
                 "/metrics", headers={"Authorization": "Bearer super_secret_metrics_token_123"}

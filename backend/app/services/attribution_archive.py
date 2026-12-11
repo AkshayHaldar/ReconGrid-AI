@@ -72,8 +72,7 @@ def _archive_configuration() -> tuple[str, str, str, str, dict[str, str]]:
     try:
         authority = settings._archive_authority(url, is_url=True)
         allowed = {
-            settings._archive_authority(host, is_url=False)
-            for host in settings.ATTRIBUTION_ARCHIVE_ALLOWED_HOSTS
+            settings._archive_authority(host, is_url=False) for host in settings.ATTRIBUTION_ARCHIVE_ALLOWED_HOSTS
         }
     except ValueError as exc:
         raise ArchiveNotConfiguredError("External attribution archive destination is invalid.") from exc
@@ -136,9 +135,7 @@ def _verify_envelope(value: Any, keyring: dict[str, str], expected_batch_id: str
     if key is None or not is_strong_signing_key(key):
         raise ArchiveUnverifiableError("Archive readback signing key is unavailable.")
     unsigned = {key: value[key] for key in ("schema", "export_id", "key_id", "payload")}
-    expected_id = hashlib.sha256(
-        _canonical({"schema": ARCHIVE_SCHEMA, "payload": payload})
-    ).hexdigest()
+    expected_id = hashlib.sha256(_canonical({"schema": ARCHIVE_SCHEMA, "payload": payload})).hexdigest()
     if value["export_id"] != expected_id:
         raise ArchiveUnverifiableError("Archive readback export identifier does not match its payload.")
     expected_signature = hmac.new(key.encode("utf-8"), _canonical(unsigned), hashlib.sha256).hexdigest()
@@ -195,9 +192,9 @@ async def _local_snapshot(
                 "latest_acted_at": (
                     latest_event.acted_at.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
                     if latest_event.acted_at.tzinfo is not None
-                    else latest_event.acted_at.replace(tzinfo=UTC).isoformat(timespec="microseconds").replace(
-                        "+00:00", "Z"
-                    )
+                    else latest_event.acted_at.replace(tzinfo=UTC)
+                    .isoformat(timespec="microseconds")
+                    .replace("+00:00", "Z")
                 )
                 if latest_event is not None
                 else None,
@@ -282,10 +279,9 @@ async def export_attribution_archive(
             f"{collection_path}/{envelope['export_id']}",
         )
     verified_readback = _verify_envelope(readback, keyring, batch_id)
-    if (
-        verified_readback["export_id"] != envelope["export_id"]
-        or _canonical(verified_readback["payload"]) != _canonical(payload)
-    ):
+    if verified_readback["export_id"] != envelope["export_id"] or _canonical(
+        verified_readback["payload"]
+    ) != _canonical(payload):
         raise ArchiveUnverifiableError("External archive readback differs from the submitted signed snapshot.")
 
     coverage = await verify_external_archive_coverage(session, batch_id, transport=transport)
@@ -342,7 +338,9 @@ async def verify_external_archive_coverage(
     if status_name == "UNVERIFIABLE" and comparison != "TAMPERED":
         reason = "Local database chain is not verifiable against the signed archive."
     else:
-        reason = None if status_name == "CURRENT" else "Archived checkpoints do not exactly cover current database state."
+        reason = (
+            None if status_name == "CURRENT" else "Archived checkpoints do not exactly cover current database state."
+        )
     count = archived_payload["checkpoint_count"]
     return AttributionArchiveStatus(
         status=status_name,
@@ -439,10 +437,7 @@ async def _compare_snapshots(
                 ).in_(pairs)
             )
         )
-        archived_heads.update(
-            ((row.reconciliation_log_id, row.sequence), row.entry_hash)
-            for row in rows
-        )
+        archived_heads.update(((row.reconciliation_log_id, row.sequence), row.entry_hash) for row in rows)
     for log_id, sequence, expected_hash in archived_heads_to_verify:
         if archived_heads.get((log_id, sequence)) != expected_hash:
             return "TAMPERED"

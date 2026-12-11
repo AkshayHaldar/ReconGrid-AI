@@ -164,9 +164,9 @@ async def test_missing_checkpoint_and_legacy_status(db_session: AsyncSession):
 @pytest.mark.asyncio
 async def test_missing_historical_key_is_key_unavailable(db_session: AsyncSession, monkeypatch):
     monkeypatch.setattr(settings, "ATTRIBUTION_SIGNING_KEY_ID", "old-key")
-    monkeypatch.setattr(settings, "ATTRIBUTION_SIGNING_KEYRING_JSON", {
-        "old-key": "old-attribution-key-material-000000000001"
-    })
+    monkeypatch.setattr(
+        settings, "ATTRIBUTION_SIGNING_KEYRING_JSON", {"old-key": "old-attribution-key-material-000000000001"}
+    )
     log = await _create_log(db_session, "attribution-key-rotation")
     await append_actor_attribution(
         db_session,
@@ -333,9 +333,7 @@ async def test_attribution_and_mutation_roll_back_atomically(db_session: AsyncSe
     assert log.actor_id is None
     assert (
         await db_session.scalar(
-            select(ReconciliationActorAttribution).where(
-                ReconciliationActorAttribution.reconciliation_log_id == log.id
-            )
+            select(ReconciliationActorAttribution).where(ReconciliationActorAttribution.reconciliation_log_id == log.id)
         )
         is None
     )

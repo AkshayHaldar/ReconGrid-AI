@@ -98,9 +98,7 @@ async def find_actor_attribution(
     idempotency_key: str,
 ) -> ReconciliationActorAttribution | None:
     return await session.scalar(
-        select(ReconciliationActorAttribution).where(
-            ReconciliationActorAttribution.idempotency_key == idempotency_key
-        )
+        select(ReconciliationActorAttribution).where(ReconciliationActorAttribution.idempotency_key == idempotency_key)
     )
 
 
@@ -146,9 +144,7 @@ async def append_actor_attribution(
     key_id, key = require_current_signing_key()
 
     existing = await session.scalar(
-        select(ReconciliationActorAttribution).where(
-            ReconciliationActorAttribution.idempotency_key == idempotency_key
-        )
+        select(ReconciliationActorAttribution).where(ReconciliationActorAttribution.idempotency_key == idempotency_key)
     )
     if existing is not None:
         return existing

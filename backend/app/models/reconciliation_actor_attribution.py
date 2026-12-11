@@ -34,9 +34,7 @@ class ReconciliationActorAttribution(Base, UUIDMixin, TimestampMixin):
 
 class ReconciliationAttributionCheckpoint(Base, UUIDMixin, TimestampMixin):
     __tablename__ = "reconciliation_attribution_checkpoints"
-    __table_args__ = (
-        UniqueConstraint("reconciliation_log_id", name="uq_actor_attribution_checkpoint_log"),
-    )
+    __table_args__ = (UniqueConstraint("reconciliation_log_id", name="uq_actor_attribution_checkpoint_log"),)
 
     reconciliation_log_id: Mapped[str] = mapped_column(
         String(36),

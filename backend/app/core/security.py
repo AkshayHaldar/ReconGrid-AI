@@ -125,7 +125,7 @@ async def metrics_access_guard(
         if authorization:
             parts = authorization.split()
             if len(parts) == 2 and parts[0].lower() == "bearer":
-                if hmac.compare_digest(parts[1], expected_token):
+                if hmac.compare_digest(parts[1].encode("utf-8"), expected_token.encode("utf-8")):
                     return
         client_ip = request.client.host if request.client else None
     else:

@@ -14,11 +14,14 @@ def test_temporary_sqlite_database_url_is_allowed(tmp_path: Path):
     database_path.parent.mkdir()
     url = URL.create("sqlite+aiosqlite", database=str(database_path)).render_as_string(hide_password=False)
 
-    assert _validate_test_database_url(
-        url,
-        sqlite_root=tmp_path,
-        postgres_explicit=False,
-    ) == url
+    assert (
+        _validate_test_database_url(
+            url,
+            sqlite_root=tmp_path,
+            postgres_explicit=False,
+        )
+        == url
+    )
 
 
 def test_persistent_sqlite_database_url_is_rejected(tmp_path: Path):

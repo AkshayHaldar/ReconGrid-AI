@@ -143,7 +143,9 @@ python scripts/provision_api_token.py --user-id org:service-user --role CA_REVIE
 
 The command prints a plaintext token and its SHA-256 configuration digest. Copy the plaintext token immediately to an operator-managed secret store. **The plaintext token cannot be recovered from the digest**, and the provisioning command must not be used to copy or persist plaintext tokens into application logs or repository files. A 64-character digest alone does not prove how the original token was generated; existing credentials remain backward-compatible, but weak or legacy credentials should be rotated by provisioning a new token and replacing its digest.
 
-For local development only, an explicit loopback-only bypass can be enabled with `ENV=development`, `AUTH_DEV_BYPASS=true`, `AUTH_DEV_USER_ID=<local-id>`, and `AUTH_DEV_ROLE=<role>`. The bypass is disabled by default, ignores forwarded-IP headers, and causes startup validation to fail outside development. Its trimmed user ID has the same 255-character maximum. Automated tests use configured test credentials rather than the bypass.
+For local development only, an explicit loopback-only bypass can be enabled with `ENV=development`, `AUTH_DEV_BYPASS=true`, `AUTH_DEV_USER_ID=<local-id>`, and `AUTH_DEV_ROLE=<role>`. This is needed when using the local frontend, whose API requests do not currently include a bearer token. The bypass is disabled by default, ignores forwarded-IP headers, and causes startup validation to fail outside development. Its trimmed user ID has the same 255-character maximum. Automated tests use configured test credentials rather than the bypass.
+
+Local frontend reconciliation actions also require an active attribution signing key. Generate a local key with `python -c "import secrets; print(secrets.token_urlsafe(32))"`, then set `ATTRIBUTION_SIGNING_KEY_ID` and add that key under the same ID in `ATTRIBUTION_SIGNING_KEYRING_JSON`. Do not reuse this development key or enable the bypass in a deployed environment.
 
 ### Actor-attribution integrity and external checkpoints
 

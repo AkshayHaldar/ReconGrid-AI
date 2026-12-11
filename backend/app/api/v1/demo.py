@@ -63,9 +63,7 @@ async def reset_demo_dataset(
     """Clears all bank transactions and reconciliation logs for clean testing."""
     log_ids = select(ReconciliationLog.id).where(ReconciliationLog.batch_id == batch_id)
     await db.execute(
-        delete(ReconciliationActorAttribution).where(
-            ReconciliationActorAttribution.reconciliation_log_id.in_(log_ids)
-        )
+        delete(ReconciliationActorAttribution).where(ReconciliationActorAttribution.reconciliation_log_id.in_(log_ids))
     )
     await db.execute(
         delete(ReconciliationAttributionCheckpoint).where(

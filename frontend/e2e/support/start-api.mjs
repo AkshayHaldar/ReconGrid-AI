@@ -28,6 +28,15 @@ Object.assign(env, {
   RAZORPAY_KEY_ID: "",
   RAZORPAY_KEY_SECRET: "",
   RAZORPAY_WEBHOOK_SECRET: "e2e-webhook-secret", // test-only value, also used by support/seed.ts
+  // The backend only accepts this bypass in development, and its route guard requires the
+  // direct TCP peer to be loopback. Never copy these E2E-only settings into a deployment.
+  AUTH_DEV_BYPASS: "true",
+  AUTH_DEV_USER_ID: "e2e:playwright",
+  AUTH_DEV_ROLE: "ADMIN",
+  ATTRIBUTION_SIGNING_KEY_ID: "e2e-primary",
+  ATTRIBUTION_SIGNING_KEYRING_JSON: JSON.stringify({
+    "e2e-primary": "e2e-only-attribution-signing-key-material-32-bytes",
+  }),
   LLM_API_KEY: "",
   PYTHONUNBUFFERED: "1",
 });

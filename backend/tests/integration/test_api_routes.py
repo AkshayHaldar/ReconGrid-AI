@@ -48,9 +48,9 @@ async def test_single_human_decisions_append_history_and_undo_the_active_success
     route = "/api/v1/reconciliation/records"
 
     async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
-        approvals = await asyncio.gather(*(
-            client.post(f"{route}/{original.id}/approve", json={"note": "Reviewed"}) for _ in range(2)
-        ))
+        approvals = await asyncio.gather(
+            *(client.post(f"{route}/{original.id}/approve", json={"note": "Reviewed"}) for _ in range(2))
+        )
         assert sorted(response.status_code for response in approvals) == [200, 409]
         response = next(response for response in approvals if response.status_code == 200)
         approved = response.json()["data"]

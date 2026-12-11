@@ -448,7 +448,9 @@ async def _append_decision(
     try:
         successors = await repo.append_decisions(transitions)
     except StaleDecisionError as error:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Record changed. Refresh the ledger.") from error
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Record changed. Refresh the ledger."
+        ) from error
 
     for successor, (event_action, event_key) in zip(successors, attribution):
         await append_actor_attribution(
@@ -487,9 +489,7 @@ async def approve_suggested_match(
         {"reconciliation_log_id": record_id, "actor_id": principal.user_id},
         idempotency_key,
     )
-    log, prior_decision = await _active_decision(
-        repo, record_id, retry_key, allow_replay=bool(idempotency_key)
-    )
+    log, prior_decision = await _active_decision(repo, record_id, retry_key, allow_replay=bool(idempotency_key))
     if prior_decision is not None:
         return ApiResponse.ok(_map_log_to_item(prior_decision))
     if log.match_status != "SUGGESTED":
@@ -564,9 +564,7 @@ async def deny_suggested_match(
         {"reconciliation_log_id": record_id, "actor_id": principal.user_id},
         idempotency_key,
     )
-    log, prior_decision = await _active_decision(
-        repo, record_id, retry_key, allow_replay=bool(idempotency_key)
-    )
+    log, prior_decision = await _active_decision(repo, record_id, retry_key, allow_replay=bool(idempotency_key))
     if prior_decision is not None:
         return ApiResponse.ok(_map_log_to_item(prior_decision))
     if log.match_status != "SUGGESTED":
@@ -607,9 +605,7 @@ async def revert_human_action(
         {"reconciliation_log_id": record_id, "actor_id": principal.user_id},
         idempotency_key,
     )
-    log, prior_decision = await _active_decision(
-        repo, record_id, retry_key, allow_replay=bool(idempotency_key)
-    )
+    log, prior_decision = await _active_decision(repo, record_id, retry_key, allow_replay=bool(idempotency_key))
     if prior_decision is not None:
         return ApiResponse.ok(_map_log_to_item(prior_decision))
     if log.human_action not in ("APPROVED", "DENIED"):
@@ -672,9 +668,7 @@ async def resolve_conflict(
         },
         idempotency_key,
     )
-    log, prior_decision = await _active_decision(
-        repo, record_id, retry_key, allow_replay=bool(idempotency_key)
-    )
+    log, prior_decision = await _active_decision(repo, record_id, retry_key, allow_replay=bool(idempotency_key))
     if prior_decision is not None:
         return ApiResponse.ok(_map_log_to_item(prior_decision))
     if log.match_status != "CONFLICT":

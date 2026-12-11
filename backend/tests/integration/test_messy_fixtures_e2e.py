@@ -171,11 +171,7 @@ async def test_corrupted_file_all_invalid_rows_returns_actionable_400(db_session
     """Verifies that an upload where every row is corrupted returns an actionable 400 bad request, not 500."""
     transport = ASGITransport(app=app)
     async with authenticated_client(transport=transport, base_url="http://test") as client:
-        bad_csv = (
-            "Date,Narration,Amount\n"
-            "01-08-2026,Corrupted 1,BAD_AMOUNT_VAL\n"
-            "02-08-2026,Corrupted 2,NOT_A_NUMBER\n"
-        )
+        bad_csv = "Date,Narration,Amount\n01-08-2026,Corrupted 1,BAD_AMOUNT_VAL\n02-08-2026,Corrupted 2,NOT_A_NUMBER\n"
         files = {"file": ("corrupted.csv", io.BytesIO(bad_csv.encode("utf-8")), "text/csv")}
         resp = await client.post("/api/v1/bank/upload", data={"batch_id": "bad_batch"}, files=files)
 

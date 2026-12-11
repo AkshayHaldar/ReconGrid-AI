@@ -41,15 +41,14 @@ settings.IS_TEST_MODE = True
 settings.ENV = "testing"
 settings.AUTH_DEV_BYPASS = False
 settings.ATTRIBUTION_SIGNING_KEY_ID = "test-primary"
-settings.ATTRIBUTION_SIGNING_KEYRING_JSON = {
-    "test-primary": "test-attribution-signing-key-material-32-bytes"
-}
+settings.ATTRIBUTION_SIGNING_KEYRING_JSON = {"test-primary": "test-attribution-signing-key-material-32-bytes"}
 settings.API_CREDENTIALS_JSON = [
     ApiCredential(token_sha256=test_token_digest(role), user_id=f"test:{role.lower()}", role=role)
     for role in TEST_API_TOKENS
 ]
 if not settings.RAZORPAY_WEBHOOK_SECRET:
     settings.RAZORPAY_WEBHOOK_SECRET = "test_webhook_secret_key"
+
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     try:
@@ -88,8 +87,7 @@ def _validate_test_database_url(
 
     if parsed.drivername != "postgresql+asyncpg" or not postgres_explicit:
         raise pytest.UsageError(
-            "PostgreSQL test URLs require --postgres and POSTGRES_TEST_DATABASE_URL; "
-            "other database URLs are refused."
+            "PostgreSQL test URLs require --postgres and POSTGRES_TEST_DATABASE_URL; other database URLs are refused."
         )
     if not parsed.database or not re.search(r"(?:^|[_-])test(?:$|[_-])", parsed.database, re.IGNORECASE):
         raise pytest.UsageError("PostgreSQL test database name must contain a distinct 'test' component.")
@@ -99,9 +97,7 @@ def _validate_test_database_url(
         )
     production = make_url(settings.DATABASE_URL)
     if parsed.database == production.database:
-        raise pytest.UsageError(
-            "PostgreSQL test database name matches DATABASE_URL; refusing destructive test setup."
-        )
+        raise pytest.UsageError("PostgreSQL test database name matches DATABASE_URL; refusing destructive test setup.")
     return db_url
 
 

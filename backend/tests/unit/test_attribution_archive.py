@@ -136,7 +136,9 @@ async def test_archive_export_is_idempotent_signed_and_readback_verified(
     assert first.export_id == second.export_id
     assert len(stored) == 1
     assert len([request for request in requests if request.method == "POST"]) == 2
-    assert all(request.headers["idempotency-key"] == first.export_id for request in requests if request.method == "POST")
+    assert all(
+        request.headers["idempotency-key"] == first.export_id for request in requests if request.method == "POST"
+    )
 
 
 @pytest.mark.asyncio
@@ -313,10 +315,7 @@ async def test_external_archive_detects_removal_of_the_entire_local_attribution_
         {"log_id": log.id},
     )
     await db_session.execute(
-        text(
-            "UPDATE reconciliation_logs "
-            "SET human_action = NULL, actor_id = NULL, acted_at = NULL WHERE id = :log_id"
-        ),
+        text("UPDATE reconciliation_logs SET human_action = NULL, actor_id = NULL, acted_at = NULL WHERE id = :log_id"),
         {"log_id": log.id},
     )
     await db_session.commit()
