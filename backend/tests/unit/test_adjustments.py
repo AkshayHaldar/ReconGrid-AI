@@ -86,10 +86,16 @@ def test_foreign_currency_and_float_amounts_are_refused():
 @pytest.mark.parametrize(
     ("bank", "deductions", "expected"),
     [
-        ("96940.00", SettlementDeductions(dispute_total=Decimal("700.00"), dispute_ids=("disp_1",)),
-         "DISPUTE_HOLDBACK"),
-        ("96940.00", SettlementDeductions(adjustment_total=Decimal("700.00"), adjustment_ids=("adj_1",)),
-         "ADJUSTMENT_DEDUCTION"),
+        (
+            "96940.00",
+            SettlementDeductions(dispute_total=Decimal("700.00"), dispute_ids=("disp_1",)),
+            "DISPUTE_HOLDBACK",
+        ),
+        (
+            "96940.00",
+            SettlementDeductions(adjustment_total=Decimal("700.00"), adjustment_ids=("adj_1",)),
+            "ADJUSTMENT_DEDUCTION",
+        ),
         (
             "96440.00",
             SettlementDeductions(Decimal("700.00"), Decimal("500.00"), ("disp_1",), ("adj_1",)),

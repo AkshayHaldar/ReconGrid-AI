@@ -29,9 +29,9 @@ class AdjustmentRepository:
         """One row per provider ID, whether it arrives by webhook or settlement report."""
         insert = postgres_insert if self.session.get_bind().dialect.name == "postgresql" else sqlite_insert
         await self.session.execute(
-            insert(RazorpayAdjustment).values(**record).on_conflict_do_nothing(
-                index_elements=[RazorpayAdjustment.adjustment_id]
-            )
+            insert(RazorpayAdjustment)
+            .values(**record)
+            .on_conflict_do_nothing(index_elements=[RazorpayAdjustment.adjustment_id])
         )
         stored = await self.get(record["adjustment_id"])
         if stored is None:

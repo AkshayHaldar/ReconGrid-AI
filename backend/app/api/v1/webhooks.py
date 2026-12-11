@@ -213,20 +213,24 @@ async def reconcile_webhook_event(event_id: str) -> bool:
                     recheck = frozenset({settlement_id})
                     batch_ids = await settlement_repo.get_active_batches_for_settlement(settlement_id) or batch_ids
                     await _lock_batches(db, batch_ids)
-                await settlement_repo.upsert_settlement({
-                    "settlement_id": settlement_id,
-                    "amount": amount_inr,
-                    "gross_amount": amount_inr + fees_inr + tax_inr,
-                    "fees": fees_inr,
-                    "tax": tax_inr,
-                    "utr": setl_data.get("utr"),
-                    "status": (
-                        "failed" if event.event_type == "settlement.failed" else setl_data.get("status", "processed")
-                    ),
-                    "settlement_created_at": dt,
-                    "raw_payload": setl_data,
-                    "is_test_mode": True,
-                })
+                await settlement_repo.upsert_settlement(
+                    {
+                        "settlement_id": settlement_id,
+                        "amount": amount_inr,
+                        "gross_amount": amount_inr + fees_inr + tax_inr,
+                        "fees": fees_inr,
+                        "tax": tax_inr,
+                        "utr": setl_data.get("utr"),
+                        "status": (
+                            "failed"
+                            if event.event_type == "settlement.failed"
+                            else setl_data.get("status", "processed")
+                        ),
+                        "settlement_created_at": dt,
+                        "raw_payload": setl_data,
+                        "is_test_mode": True,
+                    }
+                )
 
             # Trigger immediate reconciliation
             bank_repo = BankRepository(db)

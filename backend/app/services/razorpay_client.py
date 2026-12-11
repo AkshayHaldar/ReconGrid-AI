@@ -359,8 +359,10 @@ class RazorpayClient:
                     page = await self._fetch_refunds_page(client, 1000, offset, settlement_month=month)
                     for row in page:
                         if (
-                            row.get("type") == "adjustment" and row.get("settled") is True
-                            and row.get("currency") == "INR" and row.get("settlement_id") in known
+                            row.get("type") == "adjustment"
+                            and row.get("settled") is True
+                            and row.get("currency") == "INR"
+                            and row.get("settlement_id") in known
                         ):
                             adjustment = RazorpayReportAdjustment.model_validate(row)
                             records.append((adjustment.to_record(row), adjustment.dispute_id))

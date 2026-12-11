@@ -179,9 +179,7 @@ class ReconciliationEngine:
                 # Reuploads retain resolved decisions and retry only pending or unlogged rows.
                 # Rows on a settlement whose figures just changed are decided again, unless a person resolved them.
                 claims = await self.recon_repo.get_active_claims(batch_id)
-                changed = {
-                    settlements_by_id[i].id for i in recheck_settlement_ids if i in settlements_by_id
-                }
+                changed = {settlements_by_id[i].id for i in recheck_settlement_ids if i in settlements_by_id}
                 rechecked = await self.recon_repo.get_undecided_rows_on(batch_id, changed) if changed else set()
                 bank_transactions = [
                     tx

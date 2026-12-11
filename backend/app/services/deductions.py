@@ -21,9 +21,7 @@ def effective_rows(rows: Iterable[RazorpayAdjustment]) -> list[RazorpayAdjustmen
     """The settlement report is authoritative: it replaces the webhook row of any dispute it mentions."""
     rows = list(rows)
     reported = {
-        (row.settlement_id, row.raw_payload.get("dispute_id"))
-        for row in rows
-        if row.raw_payload.get("dispute_id")
+        (row.settlement_id, row.raw_payload.get("dispute_id")) for row in rows if row.raw_payload.get("dispute_id")
     }
     return [row for row in rows if (row.settlement_id, row.adjustment_id) not in reported]
 

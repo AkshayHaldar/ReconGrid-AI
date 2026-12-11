@@ -34,9 +34,7 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index("ix_razorpay_adjustments_id", "razorpay_adjustments", ["id"])
-    op.create_index(
-        "ix_razorpay_adjustments_adjustment_id", "razorpay_adjustments", ["adjustment_id"], unique=True
-    )
+    op.create_index("ix_razorpay_adjustments_adjustment_id", "razorpay_adjustments", ["adjustment_id"], unique=True)
     op.create_index("ix_razorpay_adjustments_entity_id", "razorpay_adjustments", ["entity_id"])
     op.create_index("ix_razorpay_adjustments_settlement_id", "razorpay_adjustments", ["settlement_id"])
 
