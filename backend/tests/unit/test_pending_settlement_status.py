@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main import app
@@ -16,6 +16,7 @@ from app.models.razorpay_settlement import RazorpaySettlement
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.services.reconciliation import ReconciliationEngine
 from app.utils.money import calculate_standard_fees
+from tests.api_client import authenticated_client
 
 
 @pytest.mark.asyncio
@@ -240,7 +241,7 @@ async def test_api_filter_by_pending_settlement_data(db_session: AsyncSession):
     await db_session.commit()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         # 1. Filter by PENDING_SETTLEMENT_DATA
         resp = await client.get("/api/v1/reconciliation/api_pending_batch/records?status=PENDING_SETTLEMENT_DATA")
         assert resp.status_code == 200

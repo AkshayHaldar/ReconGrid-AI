@@ -89,6 +89,32 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             await session.close()
 
 
+async def get_mutation_db() -> AsyncGenerator[AsyncSession, None]:
+    """Open a dedicated transaction before any mutation-route database read."""
+    if db_url.startswith("sqlite"):
+        async with engine.connect() as connection:
+            await connection.exec_driver_sql("BEGIN IMMEDIATE")
+            async with AsyncSession(
+                bind=connection,
+                join_transaction_mode="create_savepoint",
+                expire_on_commit=False,
+                autoflush=False,
+            ) as session:
+                try:
+                    yield session
+                    await session.commit()
+                    await connection.commit()
+                except Exception:
+                    await session.rollback()
+                    await connection.rollback()
+                    raise
+        return
+
+    async with async_session_factory() as session:
+        async with session.begin():
+            yield session
+
+
 async def init_db() -> None:
     """Initializes schema tables on startup for local dev/testing with SQLite.
 

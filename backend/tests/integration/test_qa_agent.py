@@ -1,16 +1,17 @@
 """Integration tests for Settlement Q&A Agent."""
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main import app
+from tests.api_client import authenticated_client
 
 
 @pytest.mark.asyncio
 async def test_qa_agent_deterministic_retrieval_and_not_found(db_session: AsyncSession):
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         # Seed test record via demo seed
         await client.post("/api/v1/demo/seed?count=15")
 
@@ -40,7 +41,7 @@ async def test_qa_agent_deterministic_retrieval_and_not_found(db_session: AsyncS
 @pytest.mark.asyncio
 async def test_qa_agent_respects_custom_batch_id(db_session: AsyncSession):
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         seed_resp = await client.post("/api/v1/demo/seed?count=12&batch_id=hdfc_custom")
         assert seed_resp.status_code == 200
 

@@ -4,16 +4,17 @@ import io
 
 import pytest
 from fastapi import HTTPException, UploadFile
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 
 from app.api.v1.bank import validate_statement_upload
 from app.main import app
+from tests.api_client import authenticated_client
 
 LIMIT_BYTES = 15 * 1024 * 1024
 
 
 async def _post(filename: str, payload: bytes):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         files = {"file": (filename, io.BytesIO(payload), "text/csv")}
         return await client.post("/api/v1/bank/upload", files=files)
 

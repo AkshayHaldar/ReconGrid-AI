@@ -30,6 +30,7 @@ from app.services import razorpay_client
 from app.services.batch_lock import BatchLockedError, ensure_batch_unlocked, lock_batch
 from app.services.razorpay_client import RazorpayClient, RazorpayFetchError
 from app.services.reconciliation import ReconciliationEngine
+from tests.api_client import authenticated_client
 
 API = "/api/v1/reconciliation"
 SIGN_OFF = {"locked_by": "CA Ramesh, Partner at ABC & Co.", "lock_note": "Audited & Approved"}
@@ -68,7 +69,7 @@ async def reload(db: AsyncSession, log_id: str) -> ReconciliationLog:
 
 @pytest.fixture
 async def client():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c
 
 

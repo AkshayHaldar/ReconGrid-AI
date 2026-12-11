@@ -3,12 +3,13 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 
 from app.main import app
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationLog
+from tests.api_client import authenticated_client
 
 
 async def test_tax_schedule_endpoint(db_session):
@@ -39,7 +40,7 @@ async def test_tax_schedule_endpoint(db_session):
     )
     await db_session.commit()
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/api/v1/reconciliation/tax-b/tax-schedule")
     assert response.status_code == 200
     data = response.json()["data"]
@@ -113,7 +114,7 @@ async def test_tax_schedule_export_has_attestation_block(db_session):
     )
     await db_session.commit()
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/api/v1/reconciliation/tax-x/tax-schedule/export")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/csv")

@@ -11,6 +11,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import get_current_principal
 from app.core.config import settings
 from app.core.database import async_session_factory, get_db
 from app.core.locks import lock_batch, lock_ledger_freeze
@@ -409,7 +410,11 @@ def _event_item(event: ProcessedWebhookEvent) -> WebhookEventItem:
     )
 
 
-@router.get("/recent", response_model=ApiResponse[list[WebhookEventItem]])
+@router.get(
+    "/recent",
+    response_model=ApiResponse[list[WebhookEventItem]],
+    dependencies=[Depends(get_current_principal)],
+)
 async def list_recent_webhook_events(
     limit: int = Query(default=RECENT_EVENTS_DEFAULT, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
@@ -424,7 +429,11 @@ async def list_recent_webhook_events(
     return ApiResponse.ok([_event_item(event) for event in events])
 
 
-@router.get("/health", response_model=ApiResponse[WebhookHealth])
+@router.get(
+    "/health",
+    response_model=ApiResponse[WebhookHealth],
+    dependencies=[Depends(get_current_principal)],
+)
 async def webhook_health(db: AsyncSession = Depends(get_db)):
     """Heartbeat for the header: live, idle, or warning when the newest delivery was refused."""
     rejected = ProcessedWebhookEvent.processing_status.in_(REJECTED_STATUSES)

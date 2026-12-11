@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from pydantic import ValidationError
 from tenacity import wait_none
 
@@ -19,6 +19,7 @@ from app.services.razorpay_client import (
     RazorpayFetchError,
     RazorpayFetchExhausted,
 )
+from tests.api_client import authenticated_client
 
 
 def _mock_status_response(status_code: int, message: str = "error") -> MagicMock:
@@ -299,7 +300,7 @@ async def test_razorpay_sync_endpoint_returns_structured_401_without_retrying(db
         patch.object(settings, "RAZORPAY_KEY_SECRET", "bad_secret"),
         patch("httpx.AsyncClient.get", new=async_get),
     ):
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post("/api/v1/razorpay/sync?batch_id=b_err", json={"count": 10})
 
     assert async_get.await_count == 1
@@ -321,7 +322,7 @@ async def test_razorpay_sync_endpoint_returns_structured_502_when_retries_exhaus
         patch("asyncio.sleep", new=AsyncMock()),
         patch("httpx.AsyncClient.get", new=async_get),
     ):
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post("/api/v1/razorpay/sync?batch_id=b_err", json={"count": 10})
 
     assert async_get.await_count == 2
@@ -393,7 +394,7 @@ async def test_razorpay_sync_endpoint_returns_structured_502_on_malformed_200_pa
         patch.object(settings, "RAZORPAY_KEY_SECRET", "good_secret"),
         patch("httpx.AsyncClient.get", new=async_get),
     ):
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post("/api/v1/razorpay/sync?batch_id=b_err", json={"count": 10})
 
     assert async_get.await_count == 1

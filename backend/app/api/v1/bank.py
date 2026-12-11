@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import require_roles
 from app.core.config import settings
 from app.core.database import get_db
 from app.repositories.bank_repo import BankRepository
@@ -47,7 +48,11 @@ async def validate_statement_upload(file: UploadFile) -> None:
         )
 
 
-@router.post("/upload", response_model=ApiResponse[BankUploadResponse])
+@router.post(
+    "/upload",
+    response_model=ApiResponse[BankUploadResponse],
+    dependencies=[Depends(require_roles("ADMIN", "CA_REVIEWER"))],
+)
 async def upload_bank_statement(
     file: UploadFile = File(...),
     batch_id: str = Form(default="default"),

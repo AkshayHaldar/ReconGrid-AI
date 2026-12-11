@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +14,7 @@ from app.models.razorpay_settlement import RazorpaySettlement
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.schemas.reconciliation import ScorecardResponse
 from app.services.reconciliation import ReconciliationEngine
+from tests.api_client import authenticated_client
 
 
 @pytest.mark.asyncio
@@ -108,7 +109,7 @@ async def test_scorecard_api_endpoint_and_record_conservation(db_session: AsyncS
 
     # Test GET scorecard endpoint
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         resp = await client.get(f"/api/v1/reconciliation/{batch_id}/scorecard")
         assert resp.status_code == 200
         payload = resp.json()

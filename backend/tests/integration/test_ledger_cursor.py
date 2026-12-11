@@ -3,13 +3,14 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from sqlalchemy import event
 
 from app.main import app
 from app.models.bank_transaction import BankTransaction
 from app.models.reconciliation_log import ReconciliationLog
 from app.repositories.reconciliation_repo import ReconciliationRepository
+from tests.api_client import authenticated_client
 
 
 async def seed(session, count=7, batch="default", start=1):
@@ -41,7 +42,7 @@ async def seed(session, count=7, batch="default", start=1):
 
 @pytest.fixture
 async def client():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
 
 

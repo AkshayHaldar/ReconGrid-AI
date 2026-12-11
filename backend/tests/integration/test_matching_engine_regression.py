@@ -30,6 +30,7 @@ from app.models.reconciliation_log import ReconciliationLog
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.services.reconciliation import ReconciliationEngine
 from app.utils.money import calculate_standard_fees
+from tests.api_client import authenticated_client
 
 
 @pytest.mark.parametrize("stored_payout", [False, True])
@@ -133,7 +134,7 @@ async def test_sync_links_refund_from_provider_report_and_uses_it_in_diagnostics
 
     monkeypatch.setattr(settings, "RAZORPAY_KEY_ID", "rzp_mock_refund_report")
     transport = MockTransport(razorpay)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as api:
         with patch(
             "app.services.razorpay_client.httpx.AsyncClient", side_effect=lambda: AsyncClient(transport=transport)
         ):
@@ -397,7 +398,7 @@ async def test_matching_engine_all_six_categories_regression(db_session: AsyncSe
 async def test_matching_engine_via_http_api_endpoints(db_session: AsyncSession):
     """Verifies that scorecard and status API endpoints return accurate metrics and conservation."""
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         # 1. Reset demo dataset
         reset_res = await client.post("/api/v1/demo/reset?batch_id=http_recon_test")
         assert reset_res.status_code == 200

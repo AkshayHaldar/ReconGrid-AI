@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import require_roles
 from app.core.database import get_db
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.common import ApiResponse
@@ -20,7 +21,11 @@ from app.services.razorpay_client import (
 router = APIRouter(prefix="/razorpay", tags=["Razorpay"])
 
 
-@router.post("/sync", response_model=ApiResponse[RazorpaySyncResponse])
+@router.post(
+    "/sync",
+    response_model=ApiResponse[RazorpaySyncResponse],
+    dependencies=[Depends(require_roles("ADMIN", "CA_REVIEWER"))],
+)
 async def sync_razorpay_settlements(
     payload: RazorpaySyncRequest = RazorpaySyncRequest(),
     batch_id: str = Query(default="default"),

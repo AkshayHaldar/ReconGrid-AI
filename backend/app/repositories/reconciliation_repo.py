@@ -11,6 +11,11 @@ from sqlalchemy import Row, and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.attribution import (
+    append_actor_attribution,
+    request_idempotency_key,
+    require_current_signing_key,
+)
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationBatch, ReconciliationLog, audit_columns
@@ -103,7 +108,8 @@ class ReconciliationRepository:
     async def lock_human_decisions(self, batch_id: str) -> None:
         if self.session.get_bind().dialect.name == "postgresql":
             await self.session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:batch))"), {"batch": f"recon-audit:{batch_id}"}
+                text("SELECT pg_advisory_xact_lock(hashtext(:batch))"),
+                {"batch": f"recon-audit:{batch_id}"},
             )
 
     async def append_decisions(
@@ -111,7 +117,7 @@ class ReconciliationRepository:
         transitions: Sequence[tuple[ReconciliationLog, dict[str, object]]],
     ) -> list[ReconciliationLog]:
         """Supersede parents, then append their successors in the same transaction."""
-        replacements = {}
+        replacements: dict[str, dict[str, object]] = {}
         for current, changes in sorted(transitions, key=lambda pair: pair[0].id):
             successor_id = str(uuid4())
             claimed = await self.session.scalar(
@@ -162,9 +168,17 @@ class ReconciliationRepository:
             is not None
         )
 
-    async def batch_approve_suggestions(self, batch_id: str, min_confidence: float) -> int:
-        """Append approvals for suggestions with no competing settlement claim."""
+    async def batch_approve_suggestions(
+        self,
+        batch_id: str,
+        min_confidence: float,
+        *,
+        actor_id: str,
+        acted_at: datetime,
+    ) -> int:
+        """Append attributed approvals for suggestions with no competing settlement claim."""
         await self.lock_human_decisions(batch_id)
+        require_current_signing_key()
         suffix = f" [Batch Approved >= {min_confidence * 100:g}% by CA]"
         competing = (
             select(ReconciliationLog.rzp_settlement_id)
@@ -185,19 +199,39 @@ class ReconciliationRepository:
             or_(ReconciliationLog.rzp_settlement_id.is_(None), ReconciliationLog.rzp_settlement_id.not_in(competing)),
         )
         candidates = (await self.session.scalars(stmt)).all()
-        decisions = await self.append_decisions(
-            [
-                (
-                    row,
-                    {
-                        "match_status": "MATCHED",
-                        "human_action": "APPROVED",
-                        "diagnostic_note": row.diagnostic_note + suffix,
-                    },
-                )
-                for row in candidates
-            ]
-        )
+        transitions = [
+            (
+                row,
+                {
+                    "match_status": "MATCHED",
+                    "human_action": "APPROVED",
+                    "diagnostic_note": row.diagnostic_note + suffix,
+                    "actor_id": actor_id,
+                    "acted_at": acted_at,
+                },
+            )
+            for row in candidates
+        ]
+        decisions = await self.append_decisions(transitions)
+        for log in decisions:
+            idempotency_key = request_idempotency_key(
+                "batch-approve",
+                {
+                    "batch_id": batch_id,
+                    "actor_id": actor_id,
+                    "min_confidence": repr(min_confidence),
+                    "reconciliation_log_id": log.id,
+                },
+                None,
+            )
+            await append_actor_attribution(
+                self.session,
+                log=log,
+                action="BATCH_APPROVED",
+                actor_id=actor_id,
+                acted_at=acted_at,
+                idempotency_key=idempotency_key,
+            )
         return len(decisions)
 
     async def stream_chain_rows(self, batch_id: str) -> AsyncIterator[Row[Any]]:
@@ -273,6 +307,8 @@ class ReconciliationRepository:
                 ReconciliationLog.match_status == "CONFLICT",
                 ReconciliationLog.superseded == False,
             )
+            .order_by(ReconciliationLog.id)
+            .with_for_update()
         )
         if exclude_log_id:
             stmt = stmt.where(ReconciliationLog.id != exclude_log_id)

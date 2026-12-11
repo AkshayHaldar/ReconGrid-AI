@@ -5,13 +5,14 @@ from decimal import Decimal
 from urllib.parse import urlencode
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main import app
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpayRefund, RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationLog
+from tests.api_client import authenticated_client
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 DEDUCTIONS = ("mdr_fees", "gst_on_fees", "tds_194o", "refund_deductions")
@@ -67,7 +68,7 @@ def _log(
 
 
 async def _request(path: str):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         return await client.get(f"/api/v1/reconciliation/{path}")
 
 
@@ -301,7 +302,7 @@ async def test_empty_batch_returns_zero_strings():
 
 
 async def test_seeded_demo_batch_agrees_across_all_three_endpoints():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         seeded = await client.post("/api/v1/demo/seed?count=60&batch_id=demo")
     assert seeded.status_code == 200, seeded.text
 

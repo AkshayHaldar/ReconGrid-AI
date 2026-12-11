@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from openpyxl import load_workbook
 from sqlalchemy import Engine, event
 from sqlalchemy.exc import SQLAlchemyError
@@ -21,6 +21,7 @@ from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationLog
 from app.repositories.reconciliation_repo import ReconciliationRepository
+from tests.api_client import authenticated_client
 
 
 def _make_db_log(batch_id: str, index: int, status: str = "MATCHED") -> ReconciliationLog:
@@ -64,7 +65,7 @@ async def test_exports_paginate_all_pages_from_database(db_session, monkeypatch)
 
     monkeypatch.setattr(reconciliation_api, "EXPORT_PAGE_SIZE", 2)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         csv_resp = await client.get(f"/api/v1/reconciliation/{batch_id}/export")
         xlsx_resp = await client.get(f"/api/v1/reconciliation/{batch_id}/export-xlsx")
         xml_resp = await client.get(f"/api/v1/reconciliation/{batch_id}/export-tally-xml")
@@ -141,7 +142,7 @@ async def test_exports_do_not_truncate_over_ten_thousand_rows(monkeypatch):
 
     monkeypatch.setattr(reconciliation_api, "ReconciliationRepository", lambda db: PaginatedStubRepo())
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         csv_resp = await client.get("/api/v1/reconciliation/large-batch/export")
         xlsx_resp = await client.get("/api/v1/reconciliation/large-batch/export-xlsx")
         xml_resp = await client.get("/api/v1/reconciliation/large-batch/export-tally-xml")
@@ -163,7 +164,7 @@ async def test_exports_do_not_truncate_over_ten_thousand_rows(monkeypatch):
 
 async def test_exports_handle_empty_batch_cleanly(db_session):
     """Empty batches return valid CSV header, XLSX workbook, and Tally XML envelope."""
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         csv_resp = await client.get("/api/v1/reconciliation/empty-batch/export")
         xlsx_resp = await client.get("/api/v1/reconciliation/empty-batch/export-xlsx")
         xml_resp = await client.get("/api/v1/reconciliation/empty-batch/export-tally-xml")
@@ -208,7 +209,7 @@ async def test_csv_export_uses_keyset_without_offset_or_count_and_handles_ties(d
 
     event.listen(Engine, "before_cursor_execute", capture_sql)
     try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.get(f"/api/v1/reconciliation/{batch_id}/export")
     finally:
         event.remove(Engine, "before_cursor_execute", capture_sql)
@@ -251,7 +252,7 @@ async def test_csv_keyset_pagination_avoids_drift_when_rows_change_mid_export(db
 
     monkeypatch.setattr(reconciliation_api, "_fetch_csv_export_page", mutating_fetch)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get(f"/api/v1/reconciliation/{batch_id}/export")
 
     assert resp.status_code == 200
@@ -273,7 +274,7 @@ async def test_csv_export_prefetches_page_one_and_surfaces_initial_db_error(monk
 
     monkeypatch.setattr(reconciliation_api, "ReconciliationRepository", lambda db: FailingFirstPageRepo())
 
-    async with AsyncClient(
+    async with authenticated_client(
         transport=ASGITransport(app=app, raise_app_exceptions=False),
         base_url="http://test",
     ) as client:
@@ -331,7 +332,7 @@ async def test_csv_export_initial_page_is_fetched_once_and_sessions_scoped_per_p
     monkeypatch.setitem(app.dependency_overrides, get_db, tracking_get_db)
     monkeypatch.setattr(ReconciliationRepository, "get_active_logs_cursor", recording_cursor)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get(f"/api/v1/reconciliation/{batch_id}/export")
 
     assert resp.status_code == 200
@@ -380,7 +381,7 @@ async def test_csv_export_session_cleanup_on_stream_cancellation_and_exception(d
     monkeypatch.setitem(app.dependency_overrides, get_db, tracking_get_db)
 
     # 1) Cancellation after reading headers + page 1: session 1 already closed cleanly, no session left open.
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         async with client.stream("GET", f"/api/v1/reconciliation/{batch_id}/export") as stream_resp:
             assert stream_resp.status_code == 200
             aiter = stream_resp.aiter_bytes()
@@ -405,7 +406,7 @@ async def test_csv_export_session_cleanup_on_stream_cancellation_and_exception(d
     monkeypatch.setattr(ReconciliationRepository, "get_active_logs_cursor", fail_on_second_page)
 
     with pytest.raises(SQLAlchemyError, match="mid-stream connection drop"):
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
             await client.get(f"/api/v1/reconciliation/{batch_id}/export")
 
     assert active_sessions == 0
@@ -483,7 +484,7 @@ async def test_csv_export_uses_async_session_factory_without_get_db_dependency(m
     monkeypatch.setattr(reconciliation_api, "async_session_factory", DummyFactorySession)
     monkeypatch.setattr(reconciliation_api, "ReconciliationRepository", FactoryRepo)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get("/api/v1/reconciliation/factory-batch/export")
 
     assert resp.status_code == 200
@@ -498,7 +499,7 @@ async def test_csv_export_sanitizes_content_disposition_filename_and_preserves_b
     db_session.add(_make_db_log(raw_batch_id, 0, status="MATCHED"))
     await db_session.commit()
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with authenticated_client(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get(f"/api/v1/reconciliation/{quote(raw_batch_id, safe='')}/export")
 
     assert resp.status_code == 200

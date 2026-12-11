@@ -4,12 +4,13 @@ import io
 from decimal import Decimal
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main import app
 from app.services.ingestion import IngestionService
 from app.utils.money import calculate_standard_fees
+from tests.api_client import authenticated_client
 
 
 @pytest.mark.asyncio
@@ -58,7 +59,7 @@ async def test_demo_seed_fee_math_alignment_produces_zero_fee_mismatch_exception
     producing zero unexplained exceptions from fee calculation drift.
     """
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with authenticated_client(transport=transport, base_url="http://test") as client:
         # Seed 60 demo records
         seed_resp = await client.post("/api/v1/demo/seed?count=60&batch_id=fee_alignment_batch")
         assert seed_resp.status_code == 200

@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -14,6 +14,10 @@ from app.core.database import get_db
 from app.core.locks import lock_ledger_freeze
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
+from app.models.reconciliation_actor_attribution import (
+    ReconciliationActorAttribution,
+    ReconciliationAttributionCheckpoint,
+)
 from app.models.reconciliation_log import ReconciliationLog
 from app.repositories.bank_repo import BankRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
@@ -57,6 +61,15 @@ async def reset_demo_dataset(
     db: AsyncSession = Depends(get_db),
 ):
     """Clears all bank transactions and reconciliation logs for clean testing."""
+    log_ids = select(ReconciliationLog.id).where(ReconciliationLog.batch_id == batch_id)
+    await db.execute(
+        delete(ReconciliationActorAttribution).where(ReconciliationActorAttribution.reconciliation_log_id.in_(log_ids))
+    )
+    await db.execute(
+        delete(ReconciliationAttributionCheckpoint).where(
+            ReconciliationAttributionCheckpoint.reconciliation_log_id.in_(log_ids)
+        )
+    )
     await db.execute(delete(ReconciliationLog).where(ReconciliationLog.batch_id == batch_id))
     await db.execute(delete(BankTransaction).where(BankTransaction.batch_id == batch_id))
     # Settlements are shared between batches: keep the ones a signed-off batch still shows.

@@ -256,6 +256,16 @@ async def test_metrics_endpoint_bearer_token_protection():
             resp_wrong_token = await client.get("/metrics", headers={"Authorization": "Bearer wrong_token"})
             assert resp_wrong_token.status_code == 401
 
+            # Invalid non-ASCII and malformed credentials must remain ordinary unauthorized responses.
+            resp_non_ascii_token = await client.get(
+                "/metrics",
+                headers={"Authorization": b"Bearer invalid-\xe9"},
+            )
+            assert resp_non_ascii_token.status_code == 401
+
+            resp_malformed = await client.get("/metrics", headers={"Authorization": "Basic token"})
+            assert resp_malformed.status_code == 401
+
             # Valid token -> 200
             resp_valid_token = await client.get(
                 "/metrics", headers={"Authorization": "Bearer super_secret_metrics_token_123"}
@@ -268,7 +278,7 @@ async def test_metrics_endpoint_bearer_token_protection():
 
 @pytest.mark.asyncio
 async def test_metrics_endpoint_internal_network_bypass():
-    """Validates that internal loopback and private network IPs can access /metrics without a bearer token."""
+    """Configured metrics tokens reject internal and loopback peers without bearer authentication."""
     original_token = settings.METRICS_BEARER_TOKEN
     try:
         settings.METRICS_BEARER_TOKEN = "require_token_unless_internal"
@@ -277,10 +287,89 @@ async def test_metrics_endpoint_internal_network_bypass():
         transport_internal = ASGITransport(app=app, client=("127.0.0.1", 54321))
         async with AsyncClient(transport=transport_internal, base_url="http://test") as client:
             resp = await client.get("/metrics")
-            assert resp.status_code == 200
-            assert "recon_total_rows_processed" in resp.text
+            assert resp.status_code == 401
+
+        # RFC1918 private peer
+        transport_private = ASGITransport(app=app, client=("10.20.30.40", 54321))
+        async with AsyncClient(transport=transport_private, base_url="http://test") as client:
+            resp = await client.get("/metrics")
+            assert resp.status_code == 401
     finally:
         settings.METRICS_BEARER_TOKEN = original_token
+
+
+@pytest.mark.parametrize(
+    "forwarded_header",
+    [
+        {"X-Forwarded-For": "127.0.0.1"},
+        {"Forwarded": "for=127.0.0.1"},
+        {"X-Real-IP": "127.0.0.1"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_metrics_forwarded_headers_do_not_bypass_configured_token(forwarded_header):
+    original_token = settings.METRICS_BEARER_TOKEN
+    try:
+        settings.METRICS_BEARER_TOKEN = "super_secret_metrics_token_123"
+        transport = ASGITransport(app=app, client=("8.8.8.8", 45000))
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            missing = await client.get("/metrics", headers=forwarded_header)
+            invalid = await client.get(
+                "/metrics",
+                headers={**forwarded_header, "Authorization": "Bearer wrong_token"},
+            )
+            valid = await client.get(
+                "/metrics",
+                headers={**forwarded_header, "Authorization": "Bearer super_secret_metrics_token_123"},
+            )
+
+            assert missing.status_code == 401
+            assert invalid.status_code == 401
+            assert valid.status_code == 200
+    finally:
+        settings.METRICS_BEARER_TOKEN = original_token
+
+
+@pytest.mark.asyncio
+async def test_metrics_no_token_preserves_only_safe_direct_development_access():
+    original_token = settings.METRICS_BEARER_TOKEN
+    original_env = settings.ENV
+    try:
+        settings.METRICS_BEARER_TOKEN = ""
+        settings.ENV = "development"
+
+        loopback = ASGITransport(app=app, client=("127.0.0.1", 54321))
+        async with AsyncClient(transport=loopback, base_url="http://test") as client:
+            assert (await client.get("/metrics")).status_code == 200
+
+        external = ASGITransport(app=app, client=("8.8.8.8", 45000))
+        async with AsyncClient(transport=external, base_url="http://test") as client:
+            response = await client.get(
+                "/metrics",
+                headers={
+                    "X-Forwarded-For": "127.0.0.1",
+                    "Forwarded": "for=127.0.0.1",
+                    "X-Real-IP": "127.0.0.1",
+                },
+            )
+            assert response.status_code == 401
+
+        private_peer = ASGITransport(app=app, client=("10.20.30.40", 45000))
+        async with AsyncClient(transport=private_peer, base_url="http://test") as client:
+            assert (await client.get("/metrics")).status_code == 401
+            forwarded = await client.get(
+                "/metrics",
+                headers={"X-Forwarded-For": "127.0.0.1", "Forwarded": "for=127.0.0.1"},
+            )
+            assert forwarded.status_code == 401
+
+        settings.ENV = "production"
+        external = ASGITransport(app=app, client=("127.0.0.1", 54321))
+        async with AsyncClient(transport=external, base_url="http://test") as client:
+            assert (await client.get("/metrics")).status_code == 401
+    finally:
+        settings.METRICS_BEARER_TOKEN = original_token
+        settings.ENV = original_env
 
 
 def test_telemetry_span_overhead_bound():
