@@ -139,7 +139,8 @@ This inventory catalogs every visual surface, modal, drawer, interactive element
 | **Status Popover** | Floating black card with diagnostic type, tier, note, and confidence score | Hovering over `StatusBadge` in table row | Mouse leave |
 | **Batch Approving** | Button disabled with text: `"Approving..."` | Clicking `"Batch Approve (≥90%)"` | Batch approval API call finishes |
 | **Upload Password Error** | Red error container with password hints auto-expanded and focus set to password input | Uploading a password-protected PDF without password | User supplies password and re-submits |
-| **Keyboard Nav (1-5, /, ?)** | Focus shifted to search box (`/`), tab switched (`1-5`), or Q&A opened (`?`) | Global keydown listener | Key released / Blur |
+| **Keyboard Nav (1-6, /, ?)** | Focus shifted to search box (`/`), tab switched (`1-6`), or Q&A opened (`?`) | Global keydown listener | Key released / Blur |
+| **Row Focused (J/K)** | Sky-blue left bar and outline on one ledger row (`ledger-row-focused`), scrolled into view | `J`/`K` (then `↓`/`↑`); `A`/`D` approve or deny it when it is `SUGGESTED` | `Esc`, or any tab/search/bank/date change |
 
 ---
 

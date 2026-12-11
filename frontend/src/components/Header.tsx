@@ -61,6 +61,16 @@ export const Header: React.FC<HeaderProps> = ({
   const [pulseOpen, setPulseOpen] = useState(false);
   const latestPoll = useRef(0);
 
+  // The modal lists Esc as "Close Drawer / Modal", so it has to close on Esc itself too.
+  useEffect(() => {
+    if (!showShortcuts) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowShortcuts(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showShortcuts]);
+
   // Heartbeat: ask the backend for webhook health now and every 30 seconds.
   useEffect(() => {
     const controller = new AbortController();
@@ -296,11 +306,16 @@ export const Header: React.FC<HeaderProps> = ({
       {/* Keyboard Shortcuts Cheat Sheet Modal */}
       {showShortcuts && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4">
-          <div className="bg-[#111318] border border-[#1e222d] rounded-xl max-w-md w-full p-4 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="keyboard-shortcuts-title"
+            className="bg-[#111318] border border-[#1e222d] rounded-xl max-w-md w-full p-4 shadow-2xl animate-in fade-in zoom-in-95 duration-150"
+          >
             <div className="flex items-center justify-between pb-3 border-b border-[#1e222d] mb-3">
               <div className="flex items-center gap-2">
                 <Keyboard className="w-4 h-4 text-neutral-300" />
-                <h3 className="text-sm font-semibold text-neutral-100 font-sans">
+                <h3 id="keyboard-shortcuts-title" className="text-sm font-semibold text-neutral-100 font-sans">
                   Keyboard Shortcuts & Controls
                 </h3>
               </div>
@@ -329,12 +344,33 @@ export const Header: React.FC<HeaderProps> = ({
                   <span className="kbd-chip">3</span>
                   <span className="kbd-chip">4</span>
                   <span className="kbd-chip">5</span>
+                  <span className="kbd-chip">6</span>
                 </div>
               </div>
               <div className="flex items-center justify-between py-1.5 px-2 bg-[#151820] rounded border border-[#1e222d]">
-                <span className="text-neutral-300">Close Drawer / Modal</span>
+                <span className="text-neutral-300">Next / Previous Ledger Row</span>
+                <div className="flex gap-1">
+                  <span className="kbd-chip">J</span>
+                  <span className="kbd-chip">K</span>
+                  <span className="kbd-chip">&darr;</span>
+                  <span className="kbd-chip">&uarr;</span>
+                </div>
+              </div>
+              <div className="flex items-center justify-between py-1.5 px-2 bg-[#151820] rounded border border-[#1e222d]">
+                <span className="text-neutral-300">Approve Focused Suggestion</span>
+                <span className="kbd-chip">A</span>
+              </div>
+              <div className="flex items-center justify-between py-1.5 px-2 bg-[#151820] rounded border border-[#1e222d]">
+                <span className="text-neutral-300">Deny Focused Suggestion</span>
+                <span className="kbd-chip">D</span>
+              </div>
+              <div className="flex items-center justify-between py-1.5 px-2 bg-[#151820] rounded border border-[#1e222d]">
+                <span className="text-neutral-300">Close Drawer / Modal, Clear Row Focus</span>
                 <span className="kbd-chip">Esc</span>
               </div>
+              <p className="pt-1 px-1 text-[10px] text-neutral-500 font-sans">
+                Arrow keys move rows once a row is focused with J or K. A and D only act on Suggested rows.
+              </p>
             </div>
 
             <div className="mt-4 pt-3 border-t border-[#1e222d] text-right">
