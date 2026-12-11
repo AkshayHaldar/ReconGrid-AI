@@ -13,8 +13,11 @@ class BankRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
-    async def get_by_row_hash(self, row_hash: str) -> BankTransaction | None:
-        stmt = select(BankTransaction).where(BankTransaction.row_hash == row_hash)
+    async def get_by_row_hash(self, batch_id: str, row_hash: str) -> BankTransaction | None:
+        stmt = select(BankTransaction).where(
+            BankTransaction.batch_id == batch_id,
+            BankTransaction.row_hash == row_hash,
+        )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
@@ -24,8 +27,8 @@ class BankRepository:
         return result.scalar_one_or_none()
 
     async def upsert_transaction(self, tx_data: dict) -> tuple[BankTransaction, bool]:
-        """Upserts a transaction based on row_hash idempotency."""
-        existing = await self.get_by_row_hash(tx_data["row_hash"])
+        """Inserts a transaction unless its batch already holds the same row_hash."""
+        existing = await self.get_by_row_hash(tx_data.get("batch_id", "default"), tx_data["row_hash"])
         if existing:
             return existing, False
 
