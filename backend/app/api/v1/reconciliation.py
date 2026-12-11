@@ -21,6 +21,7 @@ from app.core.config import settings
 from app.core.database import async_session_factory, get_db
 from app.core.locks import lock_batch
 from app.models.reconciliation_log import ReconciliationLog
+from app.repositories.fee_profile_repo import FeeProfileRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository, StaleDecisionError
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.common import ApiResponse
@@ -47,6 +48,7 @@ from app.services.batch_lock import (
 )
 from app.services.diagnostics import DiagnosticsService
 from app.services.export_service import XLSX_MEDIA_TYPE, build_reconciliation_workbook
+from app.services.fee_profile import to_fee_profile
 from app.services.reconciliation import build_audit_certificate, verify_batch_audit_chain
 from app.services.tally_export import (
     BANK_LEDGER,
@@ -737,6 +739,10 @@ async def export_tally_xml(
     """Downloads matched settlements as balanced Tally Prime Journal vouchers."""
     repo = ReconciliationRepository(db)
     logs = await _all_active_logs(repo, batch_id)
+    # Fee rules only matter for settlements that arrived without any fee or tax.
+    fee_profile = None
+    if any(log.rzp_settlement and not (log.rzp_settlement.fees or log.rzp_settlement.tax) for log in logs):
+        fee_profile = to_fee_profile(await FeeProfileRepository(db).get_effective(batch_id))
     try:
         export = build_tally_xml(
             logs,
@@ -744,6 +750,7 @@ async def export_tally_xml(
             charges_ledger=charges_ledger,
             gst_ledger=gst_ledger,
             clearing_ledger=clearing_ledger,
+            fee_profile=fee_profile,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc

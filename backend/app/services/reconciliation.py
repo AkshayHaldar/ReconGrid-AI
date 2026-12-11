@@ -26,10 +26,12 @@ from app.core.telemetry import (
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import AUDITED_FIELDS, ReconciliationLog, compute_entry_hash, compute_link_hash
+from app.repositories.fee_profile_repo import FeeProfileRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.services.batch_lock import ensure_batch_unlocked
 from app.services.diagnostics import DiagnosticResult, DiagnosticsService
+from app.services.fee_profile import to_fee_profile
 from app.utils.fuzzy import is_fuzzy_match
 from app.utils.money import format_inr, is_amount_matching, to_decimal
 
@@ -132,12 +134,15 @@ class ReconciliationEngine:
                 {settlement.settlement_id for settlement in settlements}
             )
 
+            fee_profile = to_fee_profile(await FeeProfileRepository(self.recon_repo.session).get_effective(batch_id))
+
             def evaluate(bank_tx: BankTransaction, settlement: RazorpaySettlement) -> DiagnosticResult:
                 return DiagnosticsService.evaluate_delta(
                     bank_tx,
                     settlement,
                     tolerance,
                     persisted_refund_total=refund_totals.get(settlement.settlement_id, Decimal("0.00")),
+                    fee_profile=fee_profile,
                 )
 
             # Precompute settlement cache entries
