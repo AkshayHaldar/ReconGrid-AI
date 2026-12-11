@@ -65,6 +65,14 @@ export const StatusBadge: React.FC<StatusBadgeProps> = ({
       bgClass = "bg-purple-950/40 text-purple-300 border-purple-800/60";
       icon = <ArrowDownLeft className="w-3.5 h-3.5 mr-1 shrink-0 text-purple-400" />;
       label = "REFUND ADJ";
+    } else if (diagnosticType === "DISPUTE_HOLDBACK") {
+      bgClass = "bg-rose-950/40 text-rose-300 border-rose-800/60";
+      icon = <AlertTriangle className="w-3.5 h-3.5 mr-1 shrink-0 text-rose-400" />;
+      label = "DISPUTE HOLD";
+    } else if (diagnosticType === "ADJUSTMENT_DEDUCTION") {
+      bgClass = "bg-orange-950/40 text-orange-300 border-orange-800/60";
+      icon = <ArrowDownLeft className="w-3.5 h-3.5 mr-1 shrink-0 text-orange-400" />;
+      label = "SETL ADJ";
     } else if (diagnosticType === "FX_ADJUSTED") {
       bgClass = "bg-teal-950/40 text-teal-300 border-teal-800/60";
       icon = <DollarSign className="w-3.5 h-3.5 mr-1 shrink-0 text-teal-400" />;

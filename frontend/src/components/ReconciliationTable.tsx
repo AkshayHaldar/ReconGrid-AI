@@ -23,6 +23,7 @@ import {
 import { ReconciliationRecordItem } from "@/lib/types";
 import { formatDate, formatINR } from "@/lib/formatters";
 import { StatusBadge } from "./StatusBadge";
+import { AdjustmentList } from "./AdjustmentList";
 import { LedgerSort } from "@/lib/api";
 
 interface ReconciliationTableProps {
@@ -372,6 +373,7 @@ const LedgerRow = React.memo(function LedgerRow({
                     <p className="text-neutral-200 text-xs leading-relaxed font-sans">
                       {r.diagnostic_note || "Deterministic match against gateway ledger without variance."}
                     </p>
+                    <AdjustmentList items={r.rzp_adjustments} />
                     <div className="text-[10px] text-neutral-500 font-mono pt-1">
                       Matched at: {r.matched_at ? new Date(r.matched_at).toLocaleString() : "Real-time"}
                     </div>
