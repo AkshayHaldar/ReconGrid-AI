@@ -29,6 +29,7 @@ from app.models.reconciliation_log import AUDITED_FIELDS, ReconciliationLog, com
 from app.repositories.adjustment_repo import AdjustmentRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
+from app.services.batch_lock import ensure_batch_unlocked
 from app.services.diagnostics import DiagnosticResult, DiagnosticsService
 from app.utils.fuzzy import is_fuzzy_match
 from app.utils.money import format_inr, is_amount_matching, to_decimal
@@ -120,7 +121,12 @@ class ReconciliationEngine:
         incremental: bool = False,
         recheck_settlement_ids: frozenset[str] = frozenset(),
     ) -> list[ReconciliationLog]:
-        """Runs the deterministic multi-tier matching pipeline across the dataset."""
+        """Runs the deterministic multi-tier matching pipeline across the dataset.
+
+        Raises BatchLockedError (HTTP 423) if the batch was signed off: a closed period is never re-matched.
+        """
+        await ensure_batch_unlocked(self.recon_repo, batch_id)
+        await self.recon_repo.lock_human_decisions(batch_id)
         with recon_batch_duration_seconds.time():
             t_start = time.perf_counter()
             tolerance = settings.RECONCILIATION_TOLERANCE_INR
@@ -135,7 +141,9 @@ class ReconciliationEngine:
 
             def evaluate(bank_tx: BankTransaction, settlement: RazorpaySettlement) -> DiagnosticResult:
                 return DiagnosticsService.evaluate_delta(
-                    bank_tx, settlement, tolerance,
+                    bank_tx,
+                    settlement,
+                    tolerance,
                     persisted_refund_total=refund_totals.get(settlement.settlement_id, Decimal("0.00")),
                     deductions=deductions.get(settlement.settlement_id),
                 )

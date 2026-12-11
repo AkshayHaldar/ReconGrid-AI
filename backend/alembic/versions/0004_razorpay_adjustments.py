@@ -1,7 +1,7 @@
 """Add razorpay_adjustments for settlement adjustments and dispute holdbacks.
 
-Revision ID: 0003_razorpay_adjustments
-Revises: 0002
+Revision ID: 0004_razorpay_adjustments
+Revises: 0003
 Create Date: 2026-11-28
 """
 
@@ -12,8 +12,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "0003_razorpay_adjustments"
-down_revision: Union[str, Sequence[str], None] = "0002"
+revision: str = "0004_razorpay_adjustments"
+down_revision: Union[str, Sequence[str], None] = "0003"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
