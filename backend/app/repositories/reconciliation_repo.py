@@ -269,6 +269,16 @@ class ReconciliationRepository:
         )
         return (await self.session.execute(stmt)).scalars().all()
 
+    async def get_undecided_rows_on(self, batch_id: str, settlement_db_ids: set[str]) -> set[str]:
+        """Bank rows currently on these settlements, exceptions included, that no person has acted on."""
+        stmt = select(ReconciliationLog.bank_tx_id).where(
+            ReconciliationLog.batch_id == batch_id,
+            ReconciliationLog.superseded.is_(False),
+            ReconciliationLog.human_action.is_(None),
+            ReconciliationLog.rzp_settlement_id.in_(settlement_db_ids),
+        )
+        return set((await self.session.scalars(stmt)).all())
+
     async def get_active_status_map(self, batch_id: str) -> dict[str, str]:
         """Lightweight query returning bank_tx_id -> match_status without loading full ORM entity graphs."""
         stmt = select(ReconciliationLog.bank_tx_id, ReconciliationLog.match_status).where(

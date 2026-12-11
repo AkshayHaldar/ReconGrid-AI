@@ -1,7 +1,7 @@
 """Add nullable human actor attribution to reconciliation logs.
 
-Revision ID: 0004
-Revises: 0003
+Revision ID: 0005_reconciliation_actor_attribution
+Revises: 0004_razorpay_adjustments
 Create Date: 2026-11-29
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision: str = "0004"
-down_revision: Union[str, Sequence[str], None] = "0003"
+revision: str = "0005_reconciliation_actor_attribution"
+down_revision: Union[str, Sequence[str], None] = "0004_razorpay_adjustments"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

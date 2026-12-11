@@ -553,8 +553,9 @@ def test_migration_backfills_existing_rows_into_a_valid_chain(tmp_path, monkeypa
 
     command.upgrade(cfg, "0002")
     command.upgrade(cfg, "0003")
-    command.upgrade(cfg, "0004")
-    command.upgrade(cfg, "0005")
+    command.upgrade(cfg, "0004_razorpay_adjustments")
+    command.upgrade(cfg, "0005_reconciliation_actor_attribution")
+    command.upgrade(cfg, "0006_reconciliation_actor_attribution_hmac")
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
@@ -609,7 +610,7 @@ def test_migration_backfills_existing_rows_into_a_valid_chain(tmp_path, monkeypa
     assert "reconciliation_attribution_checkpoints" in tables
     conn.close()
 
-    command.downgrade(cfg, "0003")
+    command.downgrade(cfg, "0005_reconciliation_actor_attribution")
     conn = sqlite3.connect(db_file)
     tables = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"
@@ -618,11 +619,20 @@ def test_migration_backfills_existing_rows_into_a_valid_chain(tmp_path, monkeypa
     assert "reconciliation_attribution_checkpoints" not in tables
     conn.close()
 
-    command.downgrade(cfg, "0002")
+    command.downgrade(cfg, "0004_razorpay_adjustments")
     conn = sqlite3.connect(db_file)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(reconciliation_logs)").fetchall()}
     assert "actor_id" not in columns
     assert "acted_at" not in columns
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert "razorpay_adjustments" in tables
     conn.close()
 
+    command.downgrade(cfg, "0003")
+    conn = sqlite3.connect(db_file)
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert "razorpay_adjustments" not in tables
+    conn.close()
+
+    command.downgrade(cfg, "0002")
     command.downgrade(cfg, "0001")

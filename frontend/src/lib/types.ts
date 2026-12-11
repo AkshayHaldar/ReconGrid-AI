@@ -13,12 +13,23 @@ export type DiagnosticType =
   | "TDS_194O_DEDUCTION"
   | "BATCHED_SETTLEMENT"
   | "REFUND_ADJUSTED"
+  | "DISPUTE_HOLDBACK"
+  | "ADJUSTMENT_DEDUCTION"
   | "FX_ADJUSTED"
   | "REVERSAL"
   | "UNRESOLVED"
   | "PENDING_SETTLEMENT"
   | "DATE_AMOUNT_FALLBACK"
   | "FUZZY_MATCH";
+
+export interface SettlementAdjustment {
+  adjustment_id: string;
+  type: string;
+  /** Positive is money withheld from the payout, negative is money returned. */
+  amount: string;
+  status: string;
+  payment_id?: string | null;
+}
 
 export interface ReconciliationRecordItem {
   id: string;
@@ -46,6 +57,7 @@ export interface ReconciliationRecordItem {
   diagnostic_note: string;
   matched_at: string;
   human_action?: string | null;
+  rzp_adjustments?: SettlementAdjustment[];
 
   raw_csv_row?: Record<string, any> | null;
   raw_rzp_payload?: Record<string, any> | null;

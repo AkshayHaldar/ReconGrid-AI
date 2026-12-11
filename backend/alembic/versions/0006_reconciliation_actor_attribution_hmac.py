@@ -1,7 +1,7 @@
 """Add append-only HMAC actor attribution events and checkpoints.
 
-Revision ID: 0005
-Revises: 0004
+Revision ID: 0006_reconciliation_actor_attribution_hmac
+Revises: 0005_reconciliation_actor_attribution
 Create Date: 2026-11-29
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision: str = "0005"
-down_revision: Union[str, Sequence[str], None] = "0004"
+revision: str = "0006_reconciliation_actor_attribution_hmac"
+down_revision: Union[str, Sequence[str], None] = "0005_reconciliation_actor_attribution"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
