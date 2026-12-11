@@ -68,7 +68,7 @@ backend/
 ├── scripts/                # Benchmarking and synthetic data generators
 │   ├── benchmark_throughput.py
 │   ├── generate_scorecard_report.py
-│   └── seed_demo_data.py
+│   └── seed_test_transactions.py
 ├── tests/                  # Test suites
 │   ├── integration/        # Synthetic batch, messy fixtures, and end-to-end flows
 │   └── unit/               # Float rejection, schema validation, parser tests
