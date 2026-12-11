@@ -189,8 +189,10 @@ class DiagnosticsService:
                     return matched
 
         # Case 2b: Standard 2% MDR Fee + 18% GST estimation
-        if not fee_profile and (estimated_fee + estimated_tax > Decimal("0.00")) and is_amount_matching(
-            rzp_gross - bank_amount, estimated_fee + estimated_tax, tolerance
+        if (
+            not fee_profile
+            and (estimated_fee + estimated_tax > Decimal("0.00"))
+            and is_amount_matching(rzp_gross - bank_amount, estimated_fee + estimated_tax, tolerance)
         ):
             return DiagnosticResult(
                 diagnostic_type="FEE_DEDUCTION",

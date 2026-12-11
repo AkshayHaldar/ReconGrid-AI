@@ -37,7 +37,10 @@ def test_custom_mdr_matches_with_and_without_tds():
     rule = FeeRule("Negotiated", Decimal("0.0175"))
     plain = run("97935.00", rule)
     assert (plain.match_status, plain.diagnostic_type, plain.delta_amount) == (
-        "MATCHED", "FEE_DEDUCTION", Decimal("2065.00"))
+        "MATCHED",
+        "FEE_DEDUCTION",
+        Decimal("2065.00"),
+    )
     assert "Negotiated" in plain.diagnostic_note
     with_tds = run("96935.00", rule)
     assert (with_tds.match_status, with_tds.diagnostic_type) == ("MATCHED", "TDS_194O_DEDUCTION")
@@ -81,7 +84,9 @@ def test_tally_voucher_books_the_profile_fee_and_balances():
     bank, settlement = make("96935.00")
     profile = FeeProfile(rules=(FeeRule("Negotiated", Decimal("0.0175")),), gst_rate=GST)
     log = ReconciliationLog(
-        bank_transaction=bank, rzp_settlement=settlement, match_status="MATCHED",
+        bank_transaction=bank,
+        rzp_settlement=settlement,
+        match_status="MATCHED",
         diagnostic_type="TDS_194O_DEDUCTION",
     )
     debits, credit = build_voucher_lines(log, fee_profile=profile)
@@ -93,7 +98,9 @@ def test_tally_voucher_keeps_the_standard_estimate_for_rows_matched_before_the_p
     bank, settlement = make("96640.00")
     profile = FeeProfile(rules=(FeeRule("Negotiated", Decimal("0.0175")),), gst_rate=GST)
     log = ReconciliationLog(
-        bank_transaction=bank, rzp_settlement=settlement, match_status="MATCHED",
+        bank_transaction=bank,
+        rzp_settlement=settlement,
+        match_status="MATCHED",
         diagnostic_type="TDS_194O_DEDUCTION",
     )
     debits, credit = build_voucher_lines(log, fee_profile=profile)

@@ -52,12 +52,21 @@ async def test_engine_uses_the_saved_profile(db_session):
     async with client() as http:
         await http.put(URL.format("fees-c"), json=RULES)
     bank = BankTransaction(
-        batch_id="fees-c", row_hash="fees-c-1", date=datetime(2026, 1, 2, tzinfo=UTC),
-        amount=Decimal("97935.00"), direction="CREDIT", description="CMS", utr="UTRFEES01",
+        batch_id="fees-c",
+        row_hash="fees-c-1",
+        date=datetime(2026, 1, 2, tzinfo=UTC),
+        amount=Decimal("97935.00"),
+        direction="CREDIT",
+        description="CMS",
+        utr="UTRFEES01",
     )
     settlement = RazorpaySettlement(
-        settlement_id="setl_fees", amount=Decimal("97000.00"), gross_amount=Decimal("100000.00"),
-        utr="UTRFEES01", settlement_created_at=datetime(2026, 1, 1, tzinfo=UTC), raw_payload={},
+        settlement_id="setl_fees",
+        amount=Decimal("97000.00"),
+        gross_amount=Decimal("100000.00"),
+        utr="UTRFEES01",
+        settlement_created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        raw_payload={},
     )
     db_session.add_all([bank, settlement])
     await db_session.flush()
@@ -71,12 +80,21 @@ async def test_tally_export_books_the_saved_profile_fee(db_session):
     async with client() as http:
         await http.put(URL.format("fees-d"), json=RULES)
         bank = BankTransaction(
-            batch_id="fees-d", row_hash="fees-d-1", date=datetime(2026, 1, 2, tzinfo=UTC),
-            amount=Decimal("97935.00"), direction="CREDIT", description="CMS", utr="UTRFEES02",
+            batch_id="fees-d",
+            row_hash="fees-d-1",
+            date=datetime(2026, 1, 2, tzinfo=UTC),
+            amount=Decimal("97935.00"),
+            direction="CREDIT",
+            description="CMS",
+            utr="UTRFEES02",
         )
         settlement = RazorpaySettlement(
-            settlement_id="setl_fees_d", amount=Decimal("97000.00"), gross_amount=Decimal("100000.00"),
-            utr="UTRFEES02", settlement_created_at=datetime(2026, 1, 1, tzinfo=UTC), raw_payload={},
+            settlement_id="setl_fees_d",
+            amount=Decimal("97000.00"),
+            gross_amount=Decimal("100000.00"),
+            utr="UTRFEES02",
+            settlement_created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            raw_payload={},
         )
         db_session.add_all([bank, settlement])
         await db_session.flush()

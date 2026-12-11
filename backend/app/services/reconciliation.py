@@ -134,9 +134,7 @@ class ReconciliationEngine:
                 {settlement.settlement_id for settlement in settlements}
             )
 
-            fee_profile = to_fee_profile(
-                await FeeProfileRepository(self.recon_repo.session).get_effective(batch_id)
-            )
+            fee_profile = to_fee_profile(await FeeProfileRepository(self.recon_repo.session).get_effective(batch_id))
 
             def evaluate(bank_tx: BankTransaction, settlement: RazorpaySettlement) -> DiagnosticResult:
                 return DiagnosticsService.evaluate_delta(

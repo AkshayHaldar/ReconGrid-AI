@@ -32,9 +32,7 @@ def to_fee_profile(row: MerchantFeeProfile | None) -> FeeProfile | None:
     if row is None or not row.rules:
         return None
     return FeeProfile(
-        rules=tuple(
-            FeeRule(r["name"], Decimal(r["mdr_rate"]), to_decimal(r.get("flat_fee", "0"))) for r in row.rules
-        ),
+        rules=tuple(FeeRule(r["name"], Decimal(r["mdr_rate"]), to_decimal(r.get("flat_fee", "0"))) for r in row.rules),
         gst_rate=Decimal(str(row.gst_rate)),
         apply_tds_194o=row.apply_tds_194o,
     )
