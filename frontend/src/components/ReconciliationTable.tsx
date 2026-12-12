@@ -330,6 +330,15 @@ const LedgerRow = React.memo(function LedgerRow({
                   {r.human_action ? `CA ${r.human_action}` : "AUTO OK"}
                 </span>
               )}
+
+              {r.match_status === "PENDING_SETTLEMENT_DATA" && (
+                <span
+                  className="text-[10px] font-mono text-purple-400/80 uppercase tracking-tight"
+                  title="Waiting for the gateway settlement batch"
+                >
+                  AWAITING SYNC
+                </span>
+              )}
             </td>
           </tr>
 
