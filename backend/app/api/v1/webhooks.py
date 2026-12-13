@@ -228,7 +228,7 @@ async def reconcile_webhook_event(event_id: str) -> bool:
                         ),
                         "settlement_created_at": dt,
                         "raw_payload": setl_data,
-                        "is_test_mode": True,
+                        "is_test_mode": settings.IS_TEST_MODE,
                     }
                 )
 
