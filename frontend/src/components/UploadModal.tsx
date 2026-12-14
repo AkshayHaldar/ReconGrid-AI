@@ -34,6 +34,7 @@ import {
 interface UploadModalProps {
   isOpen: boolean;
   batchId?: string;
+  bankAccountId?: string;
   onClose: () => void;
   onUploadSuccess: () => void;
 }
@@ -84,6 +85,7 @@ const DEFAULT_BANK_HINTS = [
 export const UploadModal: React.FC<UploadModalProps> = ({
   isOpen,
   batchId = "default",
+  bankAccountId,
   onClose,
   onUploadSuccess,
 }) => {
@@ -347,7 +349,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         }
       }
 
-      await uploadBankStatement(file, batchId, password, customMappings);
+      await uploadBankStatement(file, batchId, password, customMappings, bankAccountId);
       onUploadSuccess();
       onClose();
     } catch (err: any) {

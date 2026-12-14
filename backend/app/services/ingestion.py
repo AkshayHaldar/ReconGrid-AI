@@ -34,6 +34,7 @@ class IngestionService:
         batch_id: str = "default",
         password: str | None = None,
         column_mappings: str | dict | None = None,
+        bank_account_id: str | None = None,
     ) -> BankUploadResponse:
         """Parses bank statement (CSV or PDF), records transactions, and runs reconciliation."""
         filename = file.filename or "statement.csv"
@@ -146,6 +147,7 @@ class IngestionService:
         # A signed-off period takes no new rows, so an upload cannot overwrite approved decisions.
         await ensure_batch_unlocked(self.recon_repo, batch_id)
         await self.recon_repo.lock_batch_before_upload(batch_id)
+        await self.recon_repo.lock_settlement_claims()
         inserted_count = 0
         duplicate_count = 0
         uploaded_txs = {}
@@ -158,6 +160,8 @@ class IngestionService:
                 continue
             valid_rows_count += 1
             row["batch_id"] = batch_id
+            if bank_account_id:
+                row["bank_account_id"] = bank_account_id
             tx, created = await self.bank_repo.upsert_transaction(row)
             # A globally duplicated row belongs only to the batch that first imported it.
             if tx.batch_id == batch_id:
@@ -181,7 +185,7 @@ class IngestionService:
             uploaded_txs.setdefault(tx.id, tx)
 
         # Fetch available settlements to run deterministic reconciliation
-        settlements = await self.settlement_repo.get_all()
+        settlements = await self.settlement_repo.get_available_for_batch(batch_id)
 
         # Run reconciliation pipeline
         reconciled_logs = await self.engine.reconcile_batch(

@@ -18,6 +18,7 @@ import {
   ReconciliationRecordItem,
   ReconciliationStatus,
   WaterfallSegmentId,
+  BankAccount,
 } from "@/lib/types";
 import {
   API_BASE,
@@ -30,6 +31,8 @@ import {
   denyRecord,
   revertRecord,
   resolveConflict,
+  fetchBankAccounts,
+  createBankAccount,
 } from "@/lib/api";
 
 const BANK_BATCH_MAP: Record<string, string> = {
@@ -52,12 +55,23 @@ interface ToastAction {
 
 export default function DashboardPage() {
   const [status, setStatus] = useState<ReconciliationStatus | null>(null);
+  const [accounts, setAccounts] = useState<BankAccount[]>([]);
   const [activeTab, setActiveTabState] = useState("ALL");
   const [selectedDiagnostic, setSelectedDiagnosticState] = useState("ALL");
   const [waterfallStage, setWaterfallStageState] = useState<WaterfallSegmentId | null>(null);
   const [searchQuery, setSearchQueryState] = useState("");
   const [selectedBank, setSelectedBankState] = useState("ALL");
-  const activeBatchId = BANK_BATCH_MAP[selectedBank] ?? "default";
+  const activeBatchId = selectedBank === "ALL" ? "all" : (BANK_BATCH_MAP[selectedBank] ?? "default");
+  useEffect(() => { void fetchBankAccounts().then(setAccounts).catch(() => setAccounts([])); }, []);
+  const handleCreateAccount = async () => {
+    const name = window.prompt("Account name");
+    const bankName = name && window.prompt("Bank name");
+    const last4 = bankName && window.prompt("Last 4 digits");
+    if (!name || !bankName || !last4) return;
+    const account = await createBankAccount({ name, bank_name: bankName, account_number_last4: last4 });
+    setAccounts((current) => [...current, account]);
+    setSelectedBankState(account.id);
+  };
   const ledgerView = useRef(0);
   const [batchApproveLoading, setBatchApproveLoading] = useState(false);
   const [toast, setToast] = useState<ToastAction | null>(null);
@@ -121,10 +135,10 @@ export default function DashboardPage() {
   const conflictRequest = useRef(0);
   const exportTriggerRef = useRef<HTMLElement | null>(null);
   const query = useMemo<RecordQuery>(() => ({
-    batchId: activeBatchId, status: activeTab, search: searchQuery,
+    batchId: activeBatchId, accountId: selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? undefined : selectedBank, status: activeTab, search: searchQuery,
     diagnostic: selectedDiagnostic, sort, direction,
     fromDate, toDate, waterfallStage: waterfallStage ?? undefined,
-  }), [activeBatchId, activeTab, searchQuery, selectedDiagnostic, sort, direction, fromDate, toDate, waterfallStage]);
+  }), [activeBatchId, selectedBank, activeTab, searchQuery, selectedDiagnostic, sort, direction, fromDate, toDate, waterfallStage]);
   const ledger = useLedgerRecords(query, anchorId);
   const { records, loading, pager } = ledger;
   const setRecords = pager.setRecords;
@@ -133,9 +147,10 @@ export default function DashboardPage() {
   const loadStatus = useCallback(async () => {
     const request = ++statusRequest.current;
     const view = ledgerView.current;
-    const next = await fetchStatus(activeBatchId);
+    const accountId = selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? undefined : selectedBank;
+    const next = await fetchStatus(activeBatchId, accountId);
     if (request === statusRequest.current && view === ledgerView.current) setStatus(next);
-  }, [activeBatchId]);
+  }, [activeBatchId, selectedBank]);
   // Month-end close: a signed-off batch is read-only (the API answers 423 to writes).
   const isLocked = Boolean(status?.is_locked);
   const isBatchLockedError = (err: unknown) => (err as { code?: string } | null)?.code === "BATCH_LOCKED";
@@ -358,7 +373,8 @@ export default function DashboardPage() {
     setActionError(null);
     setBatchApproveLoading(true);
     try {
-      const result = await batchApprove(activeBatchId, 0.9);
+      const accountId = selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? undefined : selectedBank;
+      const result = await batchApprove(activeBatchId, 0.9, accountId);
       const refreshed = await loadData();
       setToast({
         id: `toast-batch-${Date.now()}`,
@@ -418,7 +434,8 @@ export default function DashboardPage() {
   };
 
   const handleExportCsv = () => {
-    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export`, "_blank");
+    const accountQuery = selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? "" : `?account_id=${encodeURIComponent(selectedBank)}`;
+    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export${accountQuery}`, "_blank");
   };
 
   // The Excel button only opens the confirmation dialog; the download starts when it is confirmed.
@@ -429,14 +446,16 @@ export default function DashboardPage() {
   };
 
   const confirmExportXlsx = () => {
-    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export-xlsx`, "_blank");
+    const accountQuery = selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? "" : `?account_id=${encodeURIComponent(selectedBank)}`;
+    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export-xlsx${accountQuery}`, "_blank");
   };
 
   const handleExportTally = () => setIsTallyConfirmOpen(true);
 
   const confirmExportTally = () => {
     setIsTallyConfirmOpen(false);
-    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export-tally-xml`, "_blank");
+    const accountQuery = selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? "" : `?account_id=${encodeURIComponent(selectedBank)}`;
+    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export-tally-xml${accountQuery}`, "_blank");
   };
   const cancelExportTally = useCallback(() => setIsTallyConfirmOpen(false), []);
 
@@ -456,6 +475,8 @@ export default function DashboardPage() {
         periodDate={status?.last_reconciled_at}
         onOpenSignOff={() => setIsSignOffOpen(true)}
         isLocked={isLocked}
+        accounts={accounts}
+        onCreateAccount={() => void handleCreateAccount()}
         lockedBy={status?.locked_by}
         lockedAt={status?.locked_at}
         lockNote={status?.lock_note}
@@ -548,7 +569,8 @@ export default function DashboardPage() {
       {/* Bank Statement Upload Modal */}
       <UploadModal
         isOpen={isUploadOpen}
-        batchId={activeBatchId}
+        batchId={activeBatchId === "all" ? "default" : activeBatchId}
+        bankAccountId={selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? undefined : selectedBank}
         onClose={() => setIsUploadOpen(false)}
         onUploadSuccess={loadData}
       />

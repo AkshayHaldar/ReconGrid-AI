@@ -38,6 +38,7 @@ class BankRepository:
             "utr",
             "description",
             "raw_csv_row",
+            "bank_account_id",
         }
         filtered_data = {k: v for k, v in tx_data.items() if k in valid_fields}
         new_tx = BankTransaction(**filtered_data)
@@ -45,8 +46,12 @@ class BankRepository:
         await self.session.flush()
         return new_tx, True
 
-    async def get_all_by_batch(self, batch_id: str = "default") -> Sequence[BankTransaction]:
-        stmt = select(BankTransaction).where(BankTransaction.batch_id == batch_id).order_by(BankTransaction.date.desc())
+    async def get_all_by_batch(self, batch_id: str = "default", account_id: str | None = None) -> Sequence[BankTransaction]:
+        stmt = select(BankTransaction).order_by(BankTransaction.date.desc())
+        if batch_id != "all":
+            stmt = stmt.where(BankTransaction.batch_id == batch_id)
+        if account_id:
+            stmt = stmt.where(BankTransaction.bank_account_id == account_id)
         result = await self.session.execute(stmt)
         return result.scalars().all()
 

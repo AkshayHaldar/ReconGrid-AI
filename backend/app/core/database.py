@@ -2,11 +2,12 @@
 
 import json
 from collections.abc import AsyncGenerator
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from sqlite3 import Connection as SQLite3Connection
 
 from sqlalchemy import Engine, event
+from sqlalchemy import select
 from sqlalchemy.dialects.sqlite.aiosqlite import AsyncAdapt_aiosqlite_connection
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -97,3 +98,24 @@ async def init_db() -> None:
     if settings.ENV != "production" and db_url.startswith("sqlite"):
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            bank_accounts = Base.metadata.tables.get("bank_accounts")
+            existing = (await conn.execute(select(bank_accounts.c.id).limit(1))).scalar_one_or_none() if bank_accounts is not None else None
+            if bank_accounts is not None and existing is None:
+                now = datetime.now(UTC)
+                await conn.execute(
+                    bank_accounts.insert().values(
+                        id="00000000-0000-0000-0000-000000000001",
+                        name="Primary account",
+                        bank_name="Unspecified",
+                        account_number_last4="0000",
+                        is_default=True,
+                        is_active=True,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            claim_locks = Base.metadata.tables.get("settlement_claim_locks")
+            if claim_locks is not None:
+                await conn.execute(
+                    claim_locks.insert().values(lock_key="global", touched_at=datetime.now(UTC)).prefix_with("OR IGNORE")
+                )
