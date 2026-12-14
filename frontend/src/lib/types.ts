@@ -136,6 +136,16 @@ export interface ApiResponse<T> {
   } | null;
 }
 
+export interface BankAccount {
+  id: string;
+  name: string;
+  bank_name: string;
+  account_number_last4: string;
+  ifsc?: string | null;
+  is_default: boolean;
+  is_active: boolean;
+}
+
 export type WaterfallSegmentId =
   | "GROSS"
   | "MDR_FEE"

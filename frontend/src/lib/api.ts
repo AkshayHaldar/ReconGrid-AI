@@ -9,6 +9,7 @@ import {
   TaxSchedule,
   WaterfallSegmentId,
   WebhookEventItem,
+  BankAccount,
 } from "./types";
 
 /**
@@ -30,9 +31,22 @@ export function getApiBase(): string {
 
 export const API_BASE = getApiBase();
 
+export async function fetchBankAccounts(): Promise<BankAccount[]> {
+  const res = await fetch(`${getApiBase()}/accounts`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to fetch bank accounts");
+  return (await res.json() as ApiResponse<BankAccount[]>).data;
+}
+
+export async function createBankAccount(input: Omit<BankAccount, "id" | "is_default" | "is_active">): Promise<BankAccount> {
+  const res = await fetch(`${getApiBase()}/accounts`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) });
+  if (!res.ok) throw new Error("Failed to create bank account");
+  return (await res.json() as ApiResponse<BankAccount>).data;
+}
+
 export type LedgerSort = "date" | "bank_amount" | "rzp_amount" | "delta_amount" | "bank_utr";
 export interface RecordQuery {
   batchId: string;
+  accountId?: string;
   status: string;
   search: string;
   diagnostic: string;
@@ -64,6 +78,7 @@ export async function fetchRecordWindow(
   if (cursor) params.set("cursor", cursor);
   if (anchorId) params.set("anchor_id", anchorId);
   if (query.settlementId) params.set("settlement_id", query.settlementId);
+  if (query.accountId) params.set("account_id", query.accountId);
   if (query.waterfallStage) params.set("waterfall_stage", query.waterfallStage);
   const fromDate = query.fromDate || query.from_date;
   const toDate = query.toDate || query.to_date;
@@ -91,9 +106,10 @@ export async function collectRecordWindows(query: RecordQuery): Promise<Reconcil
   } while (true);
 }
 
-export async function fetchStatus(batchId: string = "default"): Promise<ReconciliationStatus> {
+export async function fetchStatus(batchId: string = "default", accountId?: string): Promise<ReconciliationStatus> {
   const base = getApiBase();
-  const res = await fetch(`${base}/reconciliation/${batchId}/status`, { cache: "no-store" });
+  const query = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
+  const res = await fetch(`${base}/reconciliation/${batchId}/status${query}`, { cache: "no-store" });
   if (!res.ok) throw new Error("Failed to fetch reconciliation status");
   const json: ApiResponse<ReconciliationStatus> = await res.json();
   return json.data;
@@ -259,9 +275,11 @@ export async function approveRecord(recordId: string, note?: string): Promise<Re
 
 export async function batchApprove(
   batchId: string,
-  minConfidence: number = 0.90
+  minConfidence: number = 0.90,
+  accountId?: string
 ): Promise<{ approved_count: number; batch_id: string }> {
-  const res = await fetch(`${getApiBase()}/reconciliation/${encodeURIComponent(batchId)}/batch-approve`, {
+  const suffix = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
+  const res = await fetch(`${getApiBase()}/reconciliation/${encodeURIComponent(batchId)}/batch-approve${suffix}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ min_confidence: minConfidence }),
@@ -312,11 +330,13 @@ export async function uploadBankStatement(
   file: File,
   batchId: string = "default",
   password?: string,
-  columnMappings?: Record<string, string> | string
+  columnMappings?: Record<string, string> | string,
+  bankAccountId?: string
 ): Promise<any> {
   const formData = new FormData();
   formData.append("file", file);
   formData.append("batch_id", batchId);
+  if (bankAccountId) formData.append("bank_account_id", bankAccountId);
   if (password) {
     formData.append("password", password);
   }

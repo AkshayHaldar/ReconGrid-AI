@@ -110,11 +110,12 @@ def _map_log_to_item(log: ReconciliationLog) -> ReconciliationRecordItem:
 @router.get("/{batch_id}/status", response_model=ApiResponse[ReconciliationStatusResponse])
 async def get_batch_status(
     batch_id: str = "default",
+    account_id: str | None = Query(default=None, max_length=36),
     db: AsyncSession = Depends(get_db),
 ):
     """Returns aggregated summary metrics for the dashboard summary cards."""
     repo = ReconciliationRepository(db)
-    summary = await repo.get_summary_metrics(batch_id)
+    summary = await repo.get_summary_metrics(batch_id, account_id)
     batch = await repo.get_batch(batch_id)
     if batch is not None and batch.is_locked:
         summary.update(is_locked=True, locked_at=batch.locked_at, locked_by=batch.locked_by, lock_note=batch.lock_note)
@@ -157,6 +158,8 @@ async def lock_reconciliation_batch(
     422 PREFLIGHT_FAILED when conflicts, pending items or a non-zero trial balance remain,
     409 BATCH_ALREADY_LOCKED when the period was already closed.
     """
+    if batch_id == "all":
+        raise HTTPException(status_code=400, detail="The consolidated scope is read-only and cannot be locked.")
     batch = await sign_off_batch(ReconciliationRepository(db), batch_id, lock_req.locked_by, lock_req.lock_note)
     return ApiResponse.ok(_lock_status(batch_id, batch))
 
@@ -164,6 +167,7 @@ async def lock_reconciliation_batch(
 @router.get("/{batch_id}/scorecard", response_model=ApiResponse[ScorecardResponse])
 async def get_batch_scorecard(
     batch_id: str = "default",
+    account_id: str | None = Query(default=None, max_length=36),
     db: AsyncSession = Depends(get_db),
 ):
     """Returns audit-grade scorecard metrics with separate Tier 0/1/2/3 breakdown,
@@ -171,7 +175,7 @@ async def get_batch_scorecard(
     measured throughput (rows/sec), zero-float Decimal math, and complete unfiltered exception list.
     """
     repo = ReconciliationRepository(db)
-    scorecard = await repo.get_scorecard_metrics(batch_id)
+    scorecard = await repo.get_scorecard_metrics(batch_id, account_id=account_id)
     return ApiResponse.ok(ScorecardResponse(**scorecard))
 
 
@@ -181,7 +185,11 @@ async def verify_audit_chain(
     db: AsyncSession = Depends(get_db),
 ):
     """Recomputes the SHA-256 audit chain of the batch and reports the first tampered or missing row, if any."""
-    result = await verify_batch_audit_chain(ReconciliationRepository(db), batch_id)
+    repo = ReconciliationRepository(db)
+    if batch_id == "all":
+        results = {concrete_batch: asdict(await verify_batch_audit_chain(repo, concrete_batch)) for concrete_batch in await repo.get_concrete_batch_ids()}
+        return ApiResponse.ok({"batch_id": "all", "batches": results})
+    result = await verify_batch_audit_chain(repo, batch_id)
     return ApiResponse.ok(asdict(result))
 
 
@@ -190,7 +198,9 @@ async def export_audit_certificate(
     batch_id: str = "default",
     db: AsyncSession = Depends(get_db),
 ):
-    """Downloads a JSON Audit Compliance Certificate for the batch (HMAC-signed when AUDIT_SIGNING_KEY is set)."""
+    """Downloads a JSON Audit Compliance Certificate for one concrete batch."""
+    if batch_id == "all":
+        raise HTTPException(status_code=400, detail="Audit certificates require a concrete batch; chains are never combined.")
     result = await verify_batch_audit_chain(ReconciliationRepository(db), batch_id)
     certificate = build_audit_certificate(batch_id, result, settings.AUDIT_SIGNING_KEY)
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", batch_id)
@@ -217,6 +227,7 @@ async def get_reconciliation_records(
     direction: Literal["asc", "desc"] = "desc",
     anchor_id: str | None = Query(default=None, max_length=36),
     settlement_id: str = Query(default="", max_length=36),
+    account_id: str | None = Query(default=None, max_length=36),
     from_date: str | None = Query(
         default=None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="Filter from date (YYYY-MM-DD) in IST"
     ),
@@ -241,7 +252,7 @@ async def get_reconciliation_records(
     stage_settlements = None
     if waterfall_stage is not None:
         # The same full-batch reading the waterfall endpoint counts from, so the rows match its figures.
-        batch_logs, refund_totals = await _logs_and_refund_totals(db, batch_id)
+        batch_logs, refund_totals = await _logs_and_refund_totals(db, batch_id, account_id)
         stage_settlements = stage_settlement_ids(waterfall_stage, batch_logs, refund_totals=refund_totals)
     repo = ReconciliationRepository(db)
     next_cursor, has_more = None, False
@@ -262,6 +273,7 @@ async def get_reconciliation_records(
                 to_date,
                 waterfall_stage=waterfall_stage or "",
                 stage_settlement_ids=stage_settlements,
+                account_id=account_id,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -277,6 +289,7 @@ async def get_reconciliation_records(
             from_date=from_date,
             to_date=to_date,
             settlement_ids=stage_settlements,
+            account_id=account_id,
         )
     records = [_map_log_to_item(l) for l in logs]
     settlement_ids = {r.rzp_settlement_id for r in records if r.rzp_settlement_id}
@@ -378,13 +391,16 @@ async def approve_suggested_match(
 async def batch_approve_suggested_matches(
     batch_id: str,
     request: BatchApproveRequest,
+    account_id: str | None = Query(default=None, max_length=36),
     db: AsyncSession = Depends(get_db),
 ):
     """Append approvals for high-confidence suggestions without competing settlement claims."""
+    if batch_id == "all":
+        raise HTTPException(status_code=400, detail="The consolidated scope is read-only and cannot be approved.")
     await lock_batch(db, batch_id)
     repo = ReconciliationRepository(db)
     try:
-        count = await repo.batch_approve_suggestions(batch_id, request.min_confidence)
+        count = await repo.batch_approve_suggestions(batch_id, request.min_confidence, account_id)
     except StaleDecisionError as error:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Records changed. Refresh the ledger."
@@ -595,18 +611,21 @@ async def _next_repo_page(
     batch_id: str,
     page_size: int,
     cursor: tuple[datetime, str] | None,
+    account_id: str | None = None,
 ) -> tuple[Sequence[ReconciliationLog], tuple[datetime, str] | None]:
     """Fetches one page using keyset cursor pagination when available, with legacy stub fallback."""
     if hasattr(repo, "get_active_logs_cursor"):
-        return await repo.get_active_logs_cursor(
-            batch_id=batch_id,
-            page_size=page_size,
-            cursor=cursor,
-        )
+        kwargs = {"batch_id": batch_id, "page_size": page_size, "cursor": cursor}
+        if account_id:
+            kwargs["account_id"] = account_id
+        return await repo.get_active_logs_cursor(**kwargs)
 
     # Compatibility fallback for minimal unit-test repo stubs that only define get_active_logs.
     page_num = 1 if cursor is None else int(cursor[1])
-    chunk, total = await repo.get_active_logs(batch_id=batch_id, page=page_num, page_size=page_size)
+    kwargs = {"batch_id": batch_id, "page": page_num, "page_size": page_size}
+    if account_id:
+        kwargs["account_id"] = account_id
+    chunk, total = await repo.get_active_logs(**kwargs)
     has_more = bool(chunk) and (page_num * page_size < total)
     next_cursor = (datetime.min, str(page_num + 1)) if has_more else None
     return chunk, next_cursor
@@ -616,12 +635,13 @@ async def _iter_active_log_pages(
     repo: ReconciliationRepository,
     batch_id: str,
     page_size: int | None = None,
+    account_id: str | None = None,
 ) -> AsyncIterator[Sequence[ReconciliationLog]]:
     """Yields active log pages sequentially so large batches export without OFFSET drift."""
     effective_page_size = page_size if page_size is not None else EXPORT_PAGE_SIZE
     cursor: tuple[datetime, str] | None = None
     while True:
-        chunk, cursor = await _next_repo_page(repo, batch_id, effective_page_size, cursor)
+        chunk, cursor = await _next_repo_page(repo, batch_id, effective_page_size, cursor, account_id)
         if not chunk:
             break
         yield chunk
@@ -633,10 +653,11 @@ async def _all_active_logs(
     repo: ReconciliationRepository,
     batch_id: str,
     page_size: int | None = None,
+    account_id: str | None = None,
 ) -> list[ReconciliationLog]:
     """Every active log in the batch, fetched page by page so large batches are not truncated."""
     logs: list[ReconciliationLog] = []
-    async for chunk in _iter_active_log_pages(repo, batch_id, page_size=page_size):
+    async for chunk in _iter_active_log_pages(repo, batch_id, page_size=page_size, account_id=account_id):
         logs.extend(chunk)
     return logs
 
@@ -685,11 +706,12 @@ async def _fetch_csv_export_page(
     request: Request,
     batch_id: str,
     cursor: tuple[datetime, str] | None,
+    account_id: str | None = None,
 ) -> tuple[bytes, tuple[datetime, str] | None]:
     """Fetches and serializes one CSV export page inside its own DB session scope."""
     async with _export_session_scope(request) as page_db:
         repo = ReconciliationRepository(page_db)
-        chunk, next_cursor = await _next_repo_page(repo, batch_id, EXPORT_PAGE_SIZE, cursor)
+        chunk, next_cursor = await _next_repo_page(repo, batch_id, EXPORT_PAGE_SIZE, cursor, account_id)
         payload = _csv_rows_to_bytes(_log_to_csv_row(log) for log in chunk) if chunk else b""
         return payload, next_cursor
 
@@ -705,9 +727,10 @@ def _safe_filename_part(value: str) -> str:
 async def export_reconciliation_csv(
     request: Request,
     batch_id: str = "default",
+    account_id: str | None = Query(default=None, max_length=36),
 ):
     """Streams a complete reconciliation audit ledger CSV across keyset-paginated pages."""
-    first_payload, cursor = await _fetch_csv_export_page(request, batch_id, None)
+    first_payload, cursor = await _fetch_csv_export_page(request, batch_id, None, account_id)
     safe_batch_id = _safe_filename_part(batch_id)
 
     async def _stream_csv() -> AsyncIterator[bytes]:
@@ -716,7 +739,7 @@ async def export_reconciliation_csv(
             yield first_payload
         next_cursor = cursor
         while next_cursor is not None:
-            page_payload, next_cursor = await _fetch_csv_export_page(request, batch_id, next_cursor)
+            page_payload, next_cursor = await _fetch_csv_export_page(request, batch_id, next_cursor, account_id)
             if page_payload:
                 yield page_payload
 
@@ -730,11 +753,12 @@ async def export_reconciliation_csv(
 @router.get("/{batch_id}/export-xlsx")
 async def export_reconciliation_xlsx(
     batch_id: str = "default",
+    account_id: str | None = Query(default=None, max_length=36),
     db: AsyncSession = Depends(get_db),
 ):
     """Downloads a styled Excel workbook: summary, reconciled ledger and exceptions."""
     repo = ReconciliationRepository(db)
-    logs = await _all_active_logs(repo, batch_id)
+    logs = await _all_active_logs(repo, batch_id, account_id=account_id)
     content = build_reconciliation_workbook(batch_id, logs)
     return Response(
         content=content,
@@ -746,6 +770,7 @@ async def export_reconciliation_xlsx(
 @router.get("/{batch_id}/export-tally-xml")
 async def export_tally_xml(
     batch_id: str = "default",
+    account_id: str | None = Query(default=None, max_length=36),
     bank_ledger: str = Query(default=BANK_LEDGER, min_length=1, max_length=255),
     charges_ledger: str = Query(default=GATEWAY_CHARGES_LEDGER, min_length=1, max_length=255),
     gst_ledger: str = Query(default=INPUT_GST_LEDGER, min_length=1, max_length=255),
@@ -754,7 +779,7 @@ async def export_tally_xml(
 ):
     """Downloads matched settlements as balanced Tally Prime Journal vouchers."""
     repo = ReconciliationRepository(db)
-    logs = await _all_active_logs(repo, batch_id)
+    logs = await _all_active_logs(repo, batch_id, account_id=account_id)
     try:
         export = build_tally_xml(
             logs,
@@ -775,10 +800,10 @@ async def export_tally_xml(
     )
 
 
-async def _logs_and_refund_totals(db: AsyncSession, batch_id: str) -> tuple[list, dict[str, Decimal]]:
+async def _logs_and_refund_totals(db: AsyncSession, batch_id: str, account_id: str | None = None) -> tuple[list, dict[str, Decimal]]:
     """Every active log of the batch and the processed refunds of the settlements they reference."""
     repo = ReconciliationRepository(db)
-    logs = await _all_active_logs(repo, batch_id)
+    logs = await _all_active_logs(repo, batch_id, account_id=account_id)
     settlement_ids = {log.rzp_settlement.settlement_id for log in logs if log.rzp_settlement is not None}
     locked = await repo.get_locked_batch(batch_id)
     if locked is not None:
@@ -787,8 +812,8 @@ async def _logs_and_refund_totals(db: AsyncSession, batch_id: str) -> tuple[list
     return logs, await SettlementRepository(db).get_processed_refund_totals(settlement_ids)
 
 
-async def _batch_tax_schedule(db: AsyncSession, batch_id: str, intra_state: bool) -> TaxSchedule:
-    logs, refund_totals = await _logs_and_refund_totals(db, batch_id)
+async def _batch_tax_schedule(db: AsyncSession, batch_id: str, intra_state: bool, account_id: str | None = None) -> TaxSchedule:
+    logs, refund_totals = await _logs_and_refund_totals(db, batch_id, account_id)
     return DiagnosticsService.calculate_batch_tax_schedule(
         batch_id,
         logs,
@@ -800,10 +825,11 @@ async def _batch_tax_schedule(db: AsyncSession, batch_id: str, intra_state: bool
 @router.get("/{batch_id}/waterfall", response_model=ApiResponse[FeeWaterfallResponse])
 async def get_fee_waterfall(
     batch_id: str = "default",
+    account_id: str | None = Query(default=None, max_length=36),
     db: AsyncSession = Depends(get_db),
 ):
     """Fee and tax waterfall over every active record of the batch, independent of ledger filters and paging."""
-    logs, refund_totals = await _logs_and_refund_totals(db, batch_id)
+    logs, refund_totals = await _logs_and_refund_totals(db, batch_id, account_id)
     waterfall = build_fee_waterfall(batch_id, logs, refund_totals=refund_totals)
     return ApiResponse.ok(FeeWaterfallResponse.model_validate(waterfall))
 
@@ -811,22 +837,24 @@ async def get_fee_waterfall(
 @router.get("/{batch_id}/tax-schedule")
 async def get_tax_schedule(
     batch_id: str = "default",
+    account_id: str | None = Query(default=None, max_length=36),
     intra_state: bool = Query(True, description="Split GST into CGST+SGST (true) or report it as IGST (false)"),
     db: AsyncSession = Depends(get_db),
 ):
     """Section 194-O TDS and GST input tax credit totals for the batch, with TDS deviations."""
-    schedule = await _batch_tax_schedule(db, batch_id, intra_state)
+    schedule = await _batch_tax_schedule(db, batch_id, intra_state, account_id)
     return ApiResponse.ok(asdict(schedule))
 
 
 @router.get("/{batch_id}/tax-schedule/export")
 async def export_tax_schedule(
     batch_id: str = "default",
+    account_id: str | None = Query(default=None, max_length=36),
     intra_state: bool = Query(True, description="Split GST into CGST+SGST (true) or report it as IGST (false)"),
     db: AsyncSession = Depends(get_db),
 ):
     """CSV of the tax schedule with a CA signature and UDIN attestation block."""
-    schedule = await _batch_tax_schedule(db, batch_id, intra_state)
+    schedule = await _batch_tax_schedule(db, batch_id, intra_state, account_id)
     output = io.StringIO()
     csv.writer(output).writerows(tax_schedule_csv_rows(schedule, _csv_text))
     return Response(
@@ -839,11 +867,12 @@ async def export_tax_schedule(
 @router.get("/{batch_id}/scorecard/export")
 async def export_scorecard_report(
     batch_id: str = "default",
+    account_id: str | None = Query(default=None, max_length=36),
     db: AsyncSession = Depends(get_db),
 ):
     """Generates and downloads a formal Chartered Accountant reconciliation scorecard report."""
     repo = ReconciliationRepository(db)
-    scorecard = await repo.get_scorecard_metrics(batch_id=batch_id)
+    scorecard = await repo.get_scorecard_metrics(batch_id=batch_id, account_id=account_id)
 
     lines = [
         "=" * 90,

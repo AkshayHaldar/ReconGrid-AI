@@ -4,6 +4,7 @@ import { fetchGatewayHealth } from "@/lib/api";
 import { GATEWAY_POLL_MS, formatRelative, pulseView } from "@/lib/gatewayPulse";
 import { GatewayHealth } from "@/lib/types";
 import { GatewayPulseDrawer } from "./GatewayPulseDrawer";
+import { BankAccount } from "@/lib/types";
 import {
   UploadCloud,
   Building2,
@@ -37,6 +38,8 @@ interface HeaderProps {
   lockedBy?: string | null;
   lockedAt?: string | null;
   lockNote?: string | null;
+  accounts?: BankAccount[];
+  onCreateAccount?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -54,6 +57,8 @@ export const Header: React.FC<HeaderProps> = ({
   lockedBy,
   lockedAt,
   lockNote,
+  accounts = [],
+  onCreateAccount,
 }) => {
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [health, setHealth] = useState<GatewayHealth | null>(null);
@@ -163,19 +168,13 @@ export const Header: React.FC<HeaderProps> = ({
                 <option value="ALL" className="bg-[#111318] text-neutral-200">
                   All Accounts (Consolidated ₹ Ledger)
                 </option>
-                <option value="HDFC" className="bg-[#111318] text-neutral-200">
-                  HDFC Current A/c **4019 (Primary Payouts)
-                </option>
-                <option value="ICICI" className="bg-[#111318] text-neutral-200">
-                  ICICI Current A/c **9122 (E-Collect)
-                </option>
-                <option value="SBI" className="bg-[#111318] text-neutral-200">
-                  State Bank of India A/c **3301 (Statutory)
-                </option>
-                <option value="AXIS" className="bg-[#111318] text-neutral-200">
-                  Axis Current A/c **7712 (Direct)
-                </option>
+                <option value="HDFC" className="bg-[#111318] text-neutral-200">HDFC Current A/c **4019 (Primary Payouts)</option>
+                <option value="ICICI" className="bg-[#111318] text-neutral-200">ICICI Current A/c **9122 (E-Collect)</option>
+                <option value="SBI" className="bg-[#111318] text-neutral-200">State Bank of India A/c **3301 (Statutory)</option>
+                <option value="AXIS" className="bg-[#111318] text-neutral-200">Axis Current A/c **7712 (Direct)</option>
+                {accounts.map((account) => <option key={account.id} value={account.id} className="bg-[#111318] text-neutral-200">{account.bank_name} A/c **{account.account_number_last4} ({account.name})</option>)}
               </select>
+              {onCreateAccount && <button type="button" onClick={onCreateAccount} className="ml-2 text-[10px] underline">Add</button>}
             </div>
 
             {/* Action Buttons: quiet helpers first, the main action (Upload) last */}

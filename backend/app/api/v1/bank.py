@@ -53,12 +53,15 @@ async def upload_bank_statement(
     batch_id: str = Form(default="default"),
     password: str | None = Form(default=None),
     column_mappings: str | None = Form(default=None),
+    bank_account_id: str | None = Form(default=None),
     db: AsyncSession = Depends(get_db),
 ):
     """Uploads and parses a bank statement (CSV or password-protected PDF)."""
+    if batch_id == "all":
+        raise HTTPException(status_code=400, detail="The consolidated scope is read-only; upload to a concrete batch.")
     await validate_statement_upload(file)
     service = IngestionService(db)
-    result = await service.ingest_statement(file, batch_id=batch_id, password=password, column_mappings=column_mappings)
+    result = await service.ingest_statement(file, batch_id=batch_id, password=password, column_mappings=column_mappings, bank_account_id=bank_account_id)
     return ApiResponse.ok(result)
 
 
@@ -71,10 +74,11 @@ async def get_bank_password_hints():
 @router.get("/transactions", response_model=ApiResponse[list[BankTransactionResponse]])
 async def list_bank_transactions(
     batch_id: str = "default",
+    account_id: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
     """Lists all parsed bank transactions for a batch."""
     repo = BankRepository(db)
-    txs = await repo.get_all_by_batch(batch_id)
+    txs = await repo.get_all_by_batch(batch_id, account_id)
     items = [BankTransactionResponse.model_validate(t) for t in txs]
     return ApiResponse.ok(items)
