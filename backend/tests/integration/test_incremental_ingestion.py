@@ -55,8 +55,8 @@ async def test_incremental_upload_deduplicates_and_supersedes_contested_claim(db
     first = (utr, "Razorpay first transfer", "97640.00")
     second = (utr, "Razorpay later transfer", "97640.00")
 
-    uploaded = await service.ingest_csv(_statement(today, first, first), batch)
-    assert (uploaded.inserted_count, uploaded.duplicate_count, uploaded.reconciled_immediately) == (1, 1, 1)
+    uploaded = await service.ingest_csv(_statement(today, first), batch)
+    assert (uploaded.inserted_count, uploaded.duplicate_count, uploaded.reconciled_immediately) == (1, 0, 1)
     (initial,) = await _batch_logs(db_session, batch)
     assert initial.match_status == "MATCHED"
 
@@ -125,7 +125,7 @@ async def test_incremental_upload_preserves_human_decisions(db_session: AsyncSes
     assert original.rzp_settlement_id is not None
 
 
-async def test_incremental_upload_does_not_reconcile_identical_rows_in_a_second_batch(db_session: AsyncSession):
+async def test_incremental_upload_keeps_the_same_row_in_two_batches_independent(db_session: AsyncSession):
     service = IngestionService(db_session)
     today = datetime.now(UTC)
     utr = "CMS002938491804"
@@ -133,14 +133,11 @@ async def test_incremental_upload_does_not_reconcile_identical_rows_in_a_second_
     await _only_settlement(service, today, utr)
     await service.ingest_csv(_statement(today, first), "original-batch")
     (original,) = await _batch_logs(db_session, "original-batch")
-    duplicate = await service.ingest_csv(_statement(today, first), "second-batch")
-    assert (duplicate.inserted_count, duplicate.duplicate_count, duplicate.reconciled_immediately) == (0, 1, 0)
-    assert not await _batch_logs(db_session, "second-batch")
-
-    distinct = (utr, "Second batch transfer", "97640.00")
-    await service.ingest_csv(_statement(today, distinct), "second-batch")
+    copy = await service.ingest_csv(_statement(today, first), "second-batch")
+    assert (copy.inserted_count, copy.duplicate_count, copy.reconciled_immediately) == (1, 0, 1)
     (other,) = await _batch_logs(db_session, "second-batch")
     assert other.match_status == "MATCHED"
+    assert other.bank_tx_id != original.bank_tx_id
     assert original.match_status == "MATCHED" and not original.superseded
 
 

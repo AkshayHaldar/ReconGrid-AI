@@ -43,13 +43,13 @@ async def test_bank_repository_crud(db_session: AsyncSession):
     assert found_by_id is not None
     assert found_by_id.row_hash == "hash_1234567890abcdef"
 
-    found_by_hash = await repo.get_by_row_hash("hash_1234567890abcdef")
+    found_by_hash = await repo.get_by_row_hash("batch_repo_test", "hash_1234567890abcdef")
     assert found_by_hash is not None
     assert found_by_hash.id == tx.id
 
     # Nonexistent
     assert await repo.get_by_id("nonexistent_id") is None
-    assert await repo.get_by_row_hash("nonexistent_hash") is None
+    assert await repo.get_by_row_hash("batch_repo_test", "nonexistent_hash") is None
 
     # Get all by batch
     all_batch = await repo.get_all_by_batch("batch_repo_test")

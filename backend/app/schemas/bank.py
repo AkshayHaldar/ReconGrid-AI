@@ -37,6 +37,18 @@ class BankTransactionResponse(BankTransactionBase):
     created_at: datetime
 
 
+class StatementBalanceCheck(BaseModel):
+    """Opening balance + credits - debits compared with the closing balance printed on the statement."""
+
+    is_balanced: bool
+    opening_balance: Decimal
+    total_credits: Decimal
+    total_debits: Decimal
+    expected_closing_balance: Decimal
+    closing_balance: Decimal
+    difference: Decimal  # closing_balance - expected_closing_balance
+
+
 class BankUploadResponse(BaseModel):
     batch_id: str
     filename: str
@@ -45,3 +57,5 @@ class BankUploadResponse(BaseModel):
     duplicate_count: int
     reconciled_immediately: int
     validation_errors: list[str] = Field(default_factory=list)
+    # None when the statement has no usable balance column (also PDFs read line by line or by OCR).
+    balance_check: StatementBalanceCheck | None = None

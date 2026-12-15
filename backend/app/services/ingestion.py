@@ -11,6 +11,7 @@ from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.bank import BankUploadResponse
 from app.services.batch_lock import ensure_batch_unlocked
 from app.services.reconciliation import ReconciliationEngine
+from app.utils.balance_check import check_statement_balance
 from app.utils.csv_parser import BankCsvParser
 from app.utils.pdf_parser import (
     BANK_PASSWORD_FORMATS,
@@ -159,9 +160,7 @@ class IngestionService:
             valid_rows_count += 1
             row["batch_id"] = batch_id
             tx, created = await self.bank_repo.upsert_transaction(row)
-            # A globally duplicated row belongs only to the batch that first imported it.
-            if tx.batch_id == batch_id:
-                uploaded_txs[tx.id] = tx
+            uploaded_txs[tx.id] = tx
             if created:
                 inserted_count += 1
             else:
@@ -191,6 +190,15 @@ class IngestionService:
             incremental=True,
         )
 
+        balance_check = check_statement_balance(parsed_rows)
+        if balance_check and not balance_check.is_balanced:
+            logger.warning(
+                "bank_statement_balance_mismatch",
+                filename=filename,
+                batch_id=batch_id,
+                difference=str(balance_check.difference),
+            )
+
         logger.info(
             "bank_statement_ingestion_completed",
             filename=filename,
@@ -210,6 +218,7 @@ class IngestionService:
             duplicate_count=duplicate_count,
             reconciled_immediately=len(reconciled_logs),
             validation_errors=validation_errors,
+            balance_check=balance_check,
         )
 
     # Maintain backward compatibility for any direct call
