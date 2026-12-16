@@ -60,6 +60,7 @@ from app.services.tally_export import (
 )
 from app.services.tax_schedule import TaxSchedule, tax_schedule_csv_rows
 from app.services.waterfall import WaterfallStage, build_fee_waterfall, stage_settlement_ids
+from app.services.zoho_export import build_zoho_csv
 from app.utils.money import to_decimal
 
 router = APIRouter(prefix="/reconciliation", tags=["Reconciliation Ledger"])
@@ -770,6 +771,36 @@ async def export_tally_xml(
         media_type="application/xml",
         headers={
             "Content-Disposition": "attachment; filename=reconciliation_tally_vouchers.xml",
+            "X-Skipped-Vouchers": str(len(export.skipped)),
+        },
+    )
+
+
+@router.get("/{batch_id}/export-zoho")
+async def export_zoho_journals(
+    batch_id: str = "default",
+    bank_ledger: str = Query(default=BANK_LEDGER, min_length=1, max_length=255),
+    charges_ledger: str = Query(default=GATEWAY_CHARGES_LEDGER, min_length=1, max_length=255),
+    gst_ledger: str = Query(default=INPUT_GST_LEDGER, min_length=1, max_length=255),
+    clearing_ledger: str = Query(default=CLEARING_LEDGER, min_length=1, max_length=255),
+    db: AsyncSession = Depends(get_db),
+):
+    """Downloads matched settlements as balanced Zoho Books Manual Journal CSV rows."""
+    repo = ReconciliationRepository(db)
+    logs = await _all_active_logs(repo, batch_id)
+    export = build_zoho_csv(
+        logs,
+        bank_ledger=bank_ledger,
+        charges_ledger=charges_ledger,
+        gst_ledger=gst_ledger,
+        clearing_ledger=clearing_ledger,
+        sanitize=_csv_text,
+    )
+    return Response(
+        content=export.csv,
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": "attachment; filename=reconciliation_zoho_journals.csv",
             "X-Skipped-Vouchers": str(len(export.skipped)),
         },
     )

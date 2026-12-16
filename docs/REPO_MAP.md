@@ -111,6 +111,7 @@ All frontend API calls are routed to `http://localhost:8000/api/v1` via `fronten
 | `GET` | `/reconciliation/{batch_id}/export` | Download complete audit ledger | Path: `batch_id` | CSV file |
 | `GET` | `/reconciliation/{batch_id}/export-xlsx` | Download styled workbook | Path: `batch_id` | XLSX file |
 | `GET` | `/reconciliation/{batch_id}/export-tally-xml` | Download Tally journal vouchers | Path: `batch_id`; query: `bank_ledger`, `charges_ledger`, `gst_ledger`, `clearing_ledger` | XML file |
+| `GET` | `/reconciliation/{batch_id}/export-zoho` | Download Zoho Books Manual Journal CSV | Path: `batch_id`; query: `bank_ledger`, `charges_ledger`, `gst_ledger`, `clearing_ledger` | CSV file with `X-Skipped-Vouchers` header |
 | `GET` | `/reconciliation/{batch_id}/tax-schedule` | Batch TDS and GST schedule | Path: `batch_id`; query: `intra_state` | `ApiResponse` containing tax schedule |
 | `GET` | `/reconciliation/{batch_id}/tax-schedule/export` | Download tax schedule with attestation | Path: `batch_id`; query: `intra_state` | CSV file |
 | `GET` | `/reconciliation/{batch_id}/scorecard/export` | Download formal audit scorecard | Path: `batch_id` | Plaintext report |
