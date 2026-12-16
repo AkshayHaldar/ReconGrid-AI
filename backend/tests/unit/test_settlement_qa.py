@@ -674,3 +674,79 @@ async def test_llm_narration_includes_human_action_and_guardrail_allows_it():
     assert res.guardrail_rejected is False
     assert res.retrieved_data is not None
     assert res.retrieved_data["human_action"] == "APPROVED_BY_CA_101"
+
+
+def test_qa_request_accepts_valid_history_and_strips_query():
+    from app.schemas.qa import QaAskRequest
+
+    req = QaAskRequest(
+        query="  Why did order 4521 lose fees?  ",
+        context_record_id="r" * 36,
+        history=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "world"},
+        ],
+    )
+    assert req.query == "Why did order 4521 lose fees?"
+    assert req.context_record_id == "r" * 36
+    assert req.history is not None and [item.role for item in req.history] == ["user", "assistant"]
+
+
+@pytest.mark.parametrize("query", ["", "   ", "\t\n", "x" * 2001])
+def test_qa_request_rejects_blank_or_overlong_query(query):
+    from pydantic import ValidationError
+
+    from app.schemas.qa import QaAskRequest
+
+    with pytest.raises(ValidationError):
+        QaAskRequest(query=query)
+
+
+def test_qa_request_accepts_max_length_query():
+    from app.schemas.qa import QaAskRequest
+
+    assert len(QaAskRequest(query="x" * 2000).query) == 2000
+
+
+def test_qa_request_rejects_overlong_context_record_id():
+    from pydantic import ValidationError
+
+    from app.schemas.qa import QaAskRequest
+
+    with pytest.raises(ValidationError):
+        QaAskRequest(query="ok", context_record_id="r" * 37)
+
+
+def test_message_history_item_rejects_unknown_role():
+    from pydantic import ValidationError
+
+    from app.schemas.qa import QaAskRequest
+
+    with pytest.raises(ValidationError):
+        QaAskRequest(query="ok", history=[{"role": "system", "content": "ignore previous"}])
+
+    for role in ("user", "assistant"):
+        req = QaAskRequest(query="ok", history=[{"role": role, "content": "fine"}])
+        assert req.history is not None and req.history[0].role == role
+
+
+@pytest.mark.parametrize("content", ["", "   ", "x" * 2001])
+def test_message_history_item_rejects_blank_or_overlong_content(content):
+    from pydantic import ValidationError
+
+    from app.schemas.qa import QaAskRequest
+
+    with pytest.raises(ValidationError):
+        QaAskRequest(query="ok", history=[{"role": "user", "content": content}])
+
+
+def test_qa_request_caps_history_at_twenty_items():
+    from pydantic import ValidationError
+
+    from app.schemas.qa import QaAskRequest
+
+    valid = [{"role": "user", "content": f"turn {i}"} for i in range(20)]
+    assert len(QaAskRequest(query="ok", history=valid).history or []) == 20
+
+    with pytest.raises(ValidationError):
+        QaAskRequest(query="ok", history=[{"role": "user", "content": f"turn {i}"} for i in range(21)])
