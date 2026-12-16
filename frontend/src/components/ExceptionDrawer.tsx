@@ -14,7 +14,7 @@ import {
   Info,
 } from "lucide-react";
 import { ReconciliationRecordItem } from "@/lib/types";
-import { formatDate, formatINR } from "@/lib/formatters";
+import { formatDate, formatINR, formatTime } from "@/lib/formatters";
 import { AdjustmentList } from "./AdjustmentList";
 
 interface ExceptionDrawerProps {
@@ -28,6 +28,7 @@ export const ExceptionDrawer: React.FC<ExceptionDrawerProps> = ({
 }) => {
   const [copiedBank, setCopiedBank] = useState(false);
   const [copiedRzp, setCopiedRzp] = useState(false);
+  const [copiedRecordId, setCopiedRecordId] = useState(false);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -38,6 +39,12 @@ export const ExceptionDrawer: React.FC<ExceptionDrawerProps> = ({
   }, [onClose]);
 
   if (!record) return null;
+
+  const copyRecordId = (id: string) => {
+    navigator.clipboard.writeText(id);
+    setCopiedRecordId(true);
+    setTimeout(() => setCopiedRecordId(false), 1500);
+  };
 
   const copyJson = (data: any, type: "bank" | "rzp") => {
     navigator.clipboard.writeText(JSON.stringify(data, null, 2));
@@ -85,6 +92,52 @@ export const ExceptionDrawer: React.FC<ExceptionDrawerProps> = ({
 
         {/* Content */}
         <div className="p-4 space-y-3.5 text-xs overflow-y-auto font-sans touch-scroll flex-1">
+          {/* Audit Metadata */}
+          <div className="fin-card rounded-lg p-3.5 space-y-2 shadow-xs">
+            <div className="flex items-center justify-between text-[10px] uppercase font-semibold text-neutral-400 font-mono">
+              <span className="flex items-center gap-1.5 text-neutral-300">
+                <Layers className="w-3.5 h-3.5" />
+                Audit Metadata
+              </span>
+            </div>
+            <div className="space-y-1.5 text-neutral-300 font-mono text-[11px] font-tabular bg-[#0c0e12] p-3 rounded border border-[#1e222d]">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-neutral-500">Record ID:</span>
+                <span className="flex items-center gap-1.5 text-neutral-200 font-medium text-right break-all">
+                  <span className="select-all">{record.id}</span>
+                  <button
+                    type="button"
+                    onClick={() => copyRecordId(record.id)}
+                    aria-label={copiedRecordId ? "Record ID copied" : "Copy record ID"}
+                    title={copiedRecordId ? "Copied" : "Copy record ID"}
+                    className="text-neutral-400 hover:text-neutral-200 flex items-center gap-1 p-0.5 transition cursor-pointer shrink-0"
+                  >
+                    {copiedRecordId ? (
+                      <CheckCheck className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+                    ) : (
+                      <Copy className="w-3 h-3" aria-hidden="true" />
+                    )}
+                    <span className="text-[10px] lowercase">{copiedRecordId ? "copied" : "copy"}</span>
+                  </button>
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500">Batch ID:</span>
+                <span className="text-neutral-200 text-right break-all">{record.batch_id}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500">Bank Tx ID:</span>
+                <span className="text-neutral-200 text-right break-all">{record.bank_tx_id}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500">Matched At:</span>
+                <span className="text-neutral-200 text-right">
+                  {formatDate(record.matched_at)} {formatTime(record.matched_at)}
+                </span>
+              </div>
+            </div>
+          </div>
+
           {/* Diagnostic Root-Cause Banner */}
           <div className="bg-rose-950/20 border border-rose-800/40 rounded-lg p-3.5 space-y-1.5 shadow-xs">
             <div className="text-[10px] uppercase font-semibold text-rose-400 font-mono tracking-wider flex items-center justify-between">
