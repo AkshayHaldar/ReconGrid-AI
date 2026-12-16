@@ -363,3 +363,62 @@ def test_csv_and_pdf_flag_ambiguous_integer_amounts_but_accept_decimal_rupees(am
         assert "unscaled paise" in error["validation_error"]
         assert valid["amount"] == Decimal("100000.00")
     assert csv_rows[1]["row_hash"] == pdf_rows[1]["row_hash"]
+
+
+def test_indusind_sample_fixture_parsing():
+    """Verify the IndusInd fixture skips preamble rows and preserves Decimal amounts, directions, and UTRs."""
+    fixture_path = FIXTURES_DIR / "indusind_sample.csv"
+    assert fixture_path.exists(), f"Missing fixture: {fixture_path}"
+
+    lines = fixture_path.read_text(encoding="utf-8").splitlines()
+    rows = list(BankCsvParser.parse_csv_stream(iter(lines)))
+
+    assert len(rows) == 6
+    for row in rows:
+        assert isinstance(row["amount"], Decimal)
+        assert "validation_error" not in row
+        assert row["amount"].as_tuple().exponent == -2
+
+    expected = [
+        ("2026-08-24", Decimal("98200.00"), "CREDIT", "202611210011"),
+        ("2026-08-25", Decimal("32000.00"), "DEBIT", "CHQ100294"),
+        ("2026-08-26", Decimal("4500.50"), "CREDIT", "632512345678"),
+        ("2026-08-27", Decimal("125000.00"), "CREDIT", "INDUSCN0012345678"),
+        ("2026-08-28", Decimal("40000.00"), "DEBIT", "KKBKH26325000123"),
+        ("2026-08-29", Decimal("1500.00"), "DEBIT", None),
+    ]
+    actual = [(row["date"].strftime("%Y-%m-%d"), row["amount"], row["direction"], row["utr"]) for row in rows]
+    assert actual == expected
+
+
+def test_indusind_amount_with_dr_cr_direction_column():
+    """Verify the single Amount + Dr/Cr IndusInd dialect parses both credits and debits."""
+    lines = [
+        "Tran Date,Particulars,Chq./Ref. No.,Amount,Dr/Cr",
+        '24/08/2026,UPI/202611210012/SETTLEMENT,-,"1,25,000.00",Cr',
+        "25/08/2026,NEFT/INDUSCN0012345679/VENDOR,INDUSCN0012345679,42000.50,Dr",
+    ]
+    rows = list(BankCsvParser.parse_csv_stream(iter(lines)))
+    assert len(rows) == 2
+    assert (rows[0]["amount"], rows[0]["direction"], rows[0]["utr"]) == (
+        Decimal("125000.00"),
+        "CREDIT",
+        "202611210012",
+    )
+    assert (rows[1]["amount"], rows[1]["direction"], rows[1]["utr"]) == (
+        Decimal("42000.50"),
+        "DEBIT",
+        "INDUSCN0012345679",
+    )
+
+
+def test_indusind_header_detection_does_not_collide():
+    mapping = BankCsvParser.detect_headers(
+        ["Tran Date", "Particulars", "Chq./Ref. No.", "Withdrawal (Dr)", "Deposit (Cr)"]
+    )
+    assert mapping["date"] == "Tran Date"
+    assert mapping["narration"] == "Particulars"
+    assert mapping["ref"] == "Chq./Ref. No."
+    assert mapping["withdrawal"] == "Withdrawal (Dr)"
+    assert mapping["deposit"] == "Deposit (Cr)"
+    assert "direction" not in mapping

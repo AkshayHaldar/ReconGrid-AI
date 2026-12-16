@@ -208,6 +208,38 @@ BANK_COLUMN_MAPPINGS = {
         "withdrawal": ["Withdrawals", "Debit Amount"],
         "deposit": ["Deposits", "Credit Amount"],
     },
+    "INDUSIND": {
+        "date": ["Tran Date", "Transaction Date", "Txn Date", "Value Date"],
+        "narration": ["Particulars", "Description", "Narration", "Transaction Remarks"],
+        "ref": [
+            "Chq./Ref. No.",
+            "Chq./Ref.No.",
+            "Chq./Ref. No",
+            "Chq./Ref.No",
+            "Chq. Ref. No.",
+            "Chq Ref No.",
+            "Cheque / Ref. No.",
+            "Reference No.",
+        ],
+        "withdrawal": [
+            "Withdrawal (Dr)",
+            "Withdrawal(Dr)",
+            "Withdrawal (Dr.)",
+            "Withdrawal Amount (Dr)",
+            "Withdrawal Amt. (Dr)",
+            "Withdrawal Amt.",
+        ],
+        "deposit": [
+            "Deposit (Cr)",
+            "Deposit(Cr)",
+            "Deposit (Cr.)",
+            "Deposit Amount (Cr)",
+            "Deposit Amt. (Cr)",
+            "Deposit Amt.",
+        ],
+        "amount": ["Amount", "Transaction Amount", "Txn Amount"],
+        "direction": ["Dr/Cr", "DR/CR", "Cr/Dr", "CR/DR", "Dr / Cr", "Cr / Dr"],
+    },
     "GENERIC": {
         "date": [
             "date",
