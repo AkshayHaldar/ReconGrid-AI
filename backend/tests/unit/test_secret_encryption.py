@@ -329,6 +329,38 @@ async def test_encrypted_metrics_bearer_token_decrypted_in_guard(master_key, mon
 
 
 @pytest.mark.asyncio
+async def test_undecryptable_metrics_bearer_token_fails_closed_for_external_but_allows_internal(
+    master_key, monkeypatch
+):
+    from httpx import ASGITransport, AsyncClient
+
+    from app.main import app
+
+    stale_token = security.encrypt_secret("metrics-old-token")
+    # Rotate master key so METRICS_BEARER_TOKEN can no longer be decrypted
+    monkeypatch.setattr(settings, "ENCRYPTION_MASTER_KEY", base64.urlsafe_b64encode(os.urandom(32)).decode())
+    monkeypatch.setattr(settings, "METRICS_BEARER_TOKEN", stale_token)
+
+    external_transport = ASGITransport(app=app, client=("8.8.8.8", 45000))
+    async with AsyncClient(transport=external_transport, base_url="http://test") as client:
+        # Must fail closed (401), not raise 500 or treat stale token as blank
+        resp_no_auth = await client.get("/metrics")
+        assert resp_no_auth.status_code == 401
+
+        resp_stale = await client.get("/metrics", headers={"Authorization": f"Bearer {stale_token}"})
+        assert resp_stale.status_code == 401
+
+        resp_plaintext = await client.get("/metrics", headers={"Authorization": "Bearer metrics-old-token"})
+        assert resp_plaintext.status_code == 401
+
+    internal_transport = ASGITransport(app=app, client=("127.0.0.1", 54321))
+    async with AsyncClient(transport=internal_transport, base_url="http://test") as client:
+        # Internal IP bypass still succeeds without raising HTTP 500
+        resp_internal = await client.get("/metrics")
+        assert resp_internal.status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_stale_or_tampered_llm_key_falls_back_to_deterministic_qa(master_key, monkeypatch):
     from datetime import UTC, datetime
     from decimal import Decimal

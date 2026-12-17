@@ -120,12 +120,18 @@ async def metrics_access_guard(
     authorization: str | None = Header(default=None),
 ) -> None:
     """Protects the /metrics endpoint with optional internal bearer token or internal network check."""
-    expected_token = resolve_secret(settings.METRICS_BEARER_TOKEN).strip()
-    if not expected_token:
+    expected_token: str | None
+    try:
+        expected_token = resolve_secret(settings.METRICS_BEARER_TOKEN or "").strip()
+    except ValueError as exc:
+        logger.warning("metrics_bearer_token_decrypt_failed", error=str(exc))
+        expected_token = None
+
+    if expected_token == "":
         return
 
-    # 1. Bearer Token Check
-    if authorization:
+    # 1. Bearer Token Check (fail closed when token decryption failed)
+    if expected_token is not None and authorization:
         parts = authorization.split()
         if len(parts) == 2 and parts[0].lower() == "bearer":
             if hmac.compare_digest(parts[1], expected_token):
