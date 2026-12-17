@@ -13,6 +13,7 @@ import pypdf
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.core.security import resolve_secret
 from app.utils.csv_parser import (
     BankCsvParser,
     compute_row_hash,
@@ -178,7 +179,7 @@ class BankPdfParser:
                             parsed_rows.extend(page_rows)
 
                 # 3. If still no rows and OCR is possible (scanned PDF)
-                if not parsed_rows and (settings.OCR_API_KEY or settings.GEMINI_API_KEY or settings.LLM_API_KEY):
+                if not parsed_rows and cls._has_ocr_credentials():
                     logger.info("pdf_text_empty_attempting_ocr", pages=len(pdf.pages))
                     ocr_rows = cls._extract_via_ocr(pdf)
                     parsed_rows.extend(ocr_rows)
@@ -432,6 +433,29 @@ class BankPdfParser:
     )
 
     @staticmethod
+    def _resolve_first_ocr_key(*candidates: tuple[str, str]) -> str:
+        """Return the first non-empty decrypted OCR key, skipping stale or invalid ciphertexts."""
+        for setting_name, raw in candidates:
+            if not raw:
+                continue
+            try:
+                resolved = resolve_secret(raw).strip()
+            except ValueError as exc:
+                logger.warning("ocr_secret_decrypt_failed", setting=setting_name, error=str(exc))
+                continue
+            if resolved:
+                return resolved
+        return ""
+
+    @classmethod
+    def _has_ocr_credentials(cls) -> bool:
+        """Return True when the active OCR provider resolves to a non-empty API key."""
+        if not any((settings.OCR_API_KEY, settings.GEMINI_API_KEY, settings.LLM_API_KEY)):
+            return False
+        _, api_key = cls._resolve_ocr_provider_and_key()
+        return bool(api_key)
+
+    @staticmethod
     def _resolve_ocr_provider_and_key() -> tuple[str, str]:
         """Validate OCR_PROVIDER and return normalized (provider, api_key)."""
         provider = (settings.OCR_PROVIDER or "gemini").strip().lower()
@@ -440,11 +464,20 @@ class BankPdfParser:
                 f"Unsupported OCR_PROVIDER '{settings.OCR_PROVIDER}'. Supported providers: gemini, openai, ocr_space."
             )
         if provider == "gemini":
-            api_key = settings.GEMINI_API_KEY or settings.OCR_API_KEY or settings.LLM_API_KEY
+            api_key = BankPdfParser._resolve_first_ocr_key(
+                ("GEMINI_API_KEY", settings.GEMINI_API_KEY or ""),
+                ("OCR_API_KEY", settings.OCR_API_KEY or ""),
+                ("LLM_API_KEY", settings.LLM_API_KEY or ""),
+            )
         elif provider == "openai":
-            api_key = settings.OCR_API_KEY or settings.LLM_API_KEY
+            api_key = BankPdfParser._resolve_first_ocr_key(
+                ("OCR_API_KEY", settings.OCR_API_KEY or ""),
+                ("LLM_API_KEY", settings.LLM_API_KEY or ""),
+            )
         else:
-            api_key = settings.OCR_API_KEY
+            api_key = BankPdfParser._resolve_first_ocr_key(
+                ("OCR_API_KEY", settings.OCR_API_KEY or ""),
+            )
         return provider, api_key
 
     @classmethod
