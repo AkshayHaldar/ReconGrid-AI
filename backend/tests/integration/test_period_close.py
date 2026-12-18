@@ -669,3 +669,28 @@ def test_alembic_0003_creates_and_drops_reconciliation_batches(tmp_path):
     ]
     alembic("downgrade", "0002")
     assert columns() == []
+
+
+def test_alembic_0004_creates_and_drops_batch_run_metrics(tmp_path):
+    import os
+    import sqlite3
+    import subprocess
+    import sys
+
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    db_file = tmp_path / "migrate_0004.db"
+    env = {**os.environ, "DATABASE_URL": f"sqlite+aiosqlite:///{db_file}"}
+
+    def alembic(*args):
+        subprocess.run(
+            [sys.executable, "-m", "alembic", *args], cwd=backend_dir, env=env, check=True, capture_output=True
+        )
+
+    def columns():
+        with sqlite3.connect(db_file) as conn:
+            return [row[1] for row in conn.execute("PRAGMA table_info(batch_run_metrics)")]
+
+    alembic("upgrade", "head")
+    assert columns() == ["batch_id", "processing_time_seconds", "rows_processed", "created_at", "updated_at"]
+    alembic("downgrade", "0003")
+    assert columns() == []

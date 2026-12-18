@@ -578,6 +578,7 @@ class ReconciliationEngine:
 
             t_elapsed = max(time.perf_counter() - t_start, 0.0001)
             measured_rps = len(saved_logs) / t_elapsed
+            await self.recon_repo.record_run_metric(batch_id, Decimal(str(t_elapsed)), len(saved_logs))
 
             logger.info(
                 "reconciliation_batch_completed",
