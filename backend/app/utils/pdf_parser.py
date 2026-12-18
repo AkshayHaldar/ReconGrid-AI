@@ -95,7 +95,7 @@ class BankPdfParser:
     BALANCE_HEADER = re.compile(r"(balance|bal|closing\s*balance)", re.IGNORECASE)
 
     DATE_LINE_REGEX = re.compile(
-        r"^(\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}|\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4}|\d{1,2}\s+[A-Za-z]{3}\s+\d{2,4})"
+        r"^(\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}|\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4}|\d{1,2}\s+[A-Za-z]{3}\s+\d{2,4}|\d{1,2}[\/\-][A-Za-z]{3}[\/\-]\d{2,4})"
     )
 
     @classmethod
@@ -163,9 +163,11 @@ class BankPdfParser:
 
         try:
             with pdfplumber.open(io.BytesIO(decrypted_bytes)) as pdf:
-                # 1. Try table extraction across all pages
+                # 1. Try table extraction across all pages. Continuation pages often repeat no
+                # header row, so the last header seen is carried forward to the following pages.
+                header_state: dict[str, Any] = {}
                 for page_idx, page in enumerate(pdf.pages, start=1):
-                    page_rows = cls._extract_tables_from_page(page, page_idx)
+                    page_rows = cls._extract_tables_from_page(page, page_idx, header_state)
                     parsed_rows.extend(page_rows)
 
                 # 2. If table extraction yielded nothing, try text line extraction
@@ -192,15 +194,25 @@ class BankPdfParser:
         return parsed_rows
 
     @classmethod
-    def _extract_tables_from_page(cls, page: pdfplumber.page.Page, page_idx: int) -> list[dict[str, Any]]:
-        """Extracts and normalizes transactions from tables on a PDF page."""
+    def _extract_tables_from_page(
+        cls,
+        page: pdfplumber.page.Page,
+        page_idx: int,
+        header_state: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Extracts and normalizes transactions from tables on a PDF page.
+
+        ``header_state`` carries the last column header (``map`` and ``labels``) between pages so a
+        continuation table that omits its header row is read with the previous page's columns.
+        """
         results: list[dict[str, Any]] = []
         tables = page.extract_tables()
         if not tables:
             return results
 
         for table in tables:
-            if not table or len(table) < 2:
+            inherited = bool(header_state and header_state.get("map"))
+            if not table or len(table) < (1 if inherited else 2):
                 continue
 
             # Find header index and header map
@@ -217,7 +229,16 @@ class BankPdfParser:
                     header_map = mapping
                     break
 
-            if header_idx == -1:
+            if header_idx != -1:
+                header_labels = [str(cell or "").strip() for cell in table[header_idx]]
+                if header_state is not None:
+                    header_state["map"] = header_map
+                    header_state["labels"] = header_labels
+            elif inherited and header_state is not None:
+                # Headerless continuation table: every row is data, read with the carried header.
+                header_map = header_state["map"]
+                header_labels = header_state["labels"]
+            else:
                 continue
 
             # Parse data rows below the header
@@ -286,7 +307,9 @@ class BankPdfParser:
                 }
                 try:
                     validate_raw_amount_format(
-                        amount_text, col_name=str(table[header_idx][amount_idx]), row_idx=header_idx + row_offset + 2
+                        amount_text,
+                        col_name=header_labels[amount_idx] if amount_idx < len(header_labels) else "",
+                        row_idx=header_idx + row_offset + 2,
                     )
                 except UnscaledPaiseAmountError as exc:
                     results.append(
