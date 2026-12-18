@@ -11,6 +11,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
 from app.core.config import settings
+from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationLog
 from app.utils.money import to_decimal
 
@@ -94,6 +95,18 @@ def _date(log: ReconciliationLog) -> str:
     return bank.date.strftime("%Y-%m-%d") if bank and bank.date else ""
 
 
+def _settlement_ids(legs: Sequence[RazorpaySettlement]) -> str:
+    """Payout ids of a log, joined with " + " when one bank credit settles several payouts."""
+    return " + ".join(leg.settlement_id for leg in legs)
+
+
+def _sum_legs(legs: Sequence[RazorpaySettlement], column: str) -> Decimal | None:
+    """Exact sum of one money column over every payout of a log, None when the log has no payout."""
+    if not legs:
+        return None
+    return sum((to_decimal(getattr(leg, column)) for leg in legs), Decimal("0.00"))
+
+
 def build_reconciliation_workbook(batch_id: str, logs: Sequence[ReconciliationLog]) -> bytes:
     """Returns .xlsx bytes with Executive Summary, Reconciled Ledger and Exceptions tabs."""
     matched = [log for log in logs if log.match_status == "MATCHED"]
@@ -108,15 +121,15 @@ def build_reconciliation_workbook(batch_id: str, logs: Sequence[ReconciliationLo
     # Reconciled ledger
     _write_header(ledger, LEDGER_HEADERS)
     for row, log in enumerate(matched, start=2):
-        bank, rzp = log.bank_transaction, log.rzp_settlement
+        bank, legs = log.bank_transaction, log.settlements
         _text(ledger, row, 1, _date(log))
         _text(ledger, row, 2, bank.utr if bank else "")
-        _text(ledger, row, 3, rzp.settlement_id if rzp else "")
+        _text(ledger, row, 3, _settlement_ids(legs))
         _money(ledger, row, 4, to_decimal(bank.amount) if bank else None)
-        _money(ledger, row, 5, to_decimal(rzp.gross_amount) if rzp else None)
-        _money(ledger, row, 6, to_decimal(rzp.fees) if rzp else None)
-        _money(ledger, row, 7, to_decimal(rzp.tax) if rzp else None)
-        _money(ledger, row, 8, to_decimal(rzp.amount) if rzp else None)
+        _money(ledger, row, 5, _sum_legs(legs, "gross_amount"))
+        _money(ledger, row, 6, _sum_legs(legs, "fees"))
+        _money(ledger, row, 7, _sum_legs(legs, "tax"))
+        _money(ledger, row, 8, _sum_legs(legs, "amount"))
         _text(ledger, row, 9, log.match_tier)
         _text(ledger, row, 10, log.diagnostic_type)
         _text(ledger, row, 11, log.human_action or "AUTO")
@@ -126,12 +139,12 @@ def build_reconciliation_workbook(batch_id: str, logs: Sequence[ReconciliationLo
     # Exceptions
     _write_header(exceptions, EXCEPTION_HEADERS)
     for row, log in enumerate(problems, start=2):
-        bank, rzp = log.bank_transaction, log.rzp_settlement
+        bank, legs = log.bank_transaction, log.settlements
         _text(exceptions, row, 1, _date(log))
         _text(exceptions, row, 2, bank.utr if bank else "")
-        _text(exceptions, row, 3, rzp.settlement_id if rzp else "")
+        _text(exceptions, row, 3, _settlement_ids(legs))
         _money(exceptions, row, 4, to_decimal(bank.amount) if bank else None)
-        _money(exceptions, row, 5, to_decimal(rzp.amount) if rzp else None)
+        _money(exceptions, row, 5, _sum_legs(legs, "amount"))
         _money(exceptions, row, 6, to_decimal(log.delta_amount))
         _text(exceptions, row, 7, log.match_status)
         _text(exceptions, row, 8, log.diagnostic_type)
@@ -142,9 +155,10 @@ def build_reconciliation_workbook(batch_id: str, logs: Sequence[ReconciliationLo
     # Executive summary: formulas point at the detail sheets so the totals stay in sync
     tds = sum(
         (
-            to_decimal(log.rzp_settlement.gross_amount) * settings.TDS_194O_RATE
+            to_decimal(leg.gross_amount) * settings.TDS_194O_RATE
             for log in matched
-            if log.diagnostic_type == "TDS_194O_DEDUCTION" and log.rzp_settlement
+            if log.diagnostic_type == "TDS_194O_DEDUCTION"
+            for leg in log.settlements
         ),
         Decimal("0.00"),
     )

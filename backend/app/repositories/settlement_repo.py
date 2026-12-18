@@ -13,6 +13,7 @@ from app.core.locks import lock_ledger_freeze
 from app.core.logging import logger
 from app.models.razorpay_settlement import RazorpayRefund, RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationBatch, ReconciliationLog
+from app.models.reconciliation_log_settlement import ReconciliationLogSettlement
 
 
 class SettlementRepository:
@@ -48,6 +49,19 @@ class SettlementRepository:
             stmt = stmt.where(ReconciliationLog.superseded.is_(False))
         return stmt
 
+    @staticmethod
+    def frozen_leg_settlement_ids(*, include_superseded: bool = False):
+        """DB ids of the extra payouts of batched matches that sit in a signed-off batch (see frozen_settlement_ids)."""
+        stmt = (
+            select(ReconciliationLogSettlement.rzp_settlement_id)
+            .join(ReconciliationLog, ReconciliationLog.id == ReconciliationLogSettlement.reconciliation_log_id)
+            .join(ReconciliationBatch, ReconciliationBatch.batch_id == ReconciliationLog.batch_id)
+            .where(ReconciliationBatch.is_locked.is_(True))
+        )
+        if not include_superseded:
+            stmt = stmt.where(ReconciliationLog.superseded.is_(False))
+        return stmt
+
     async def upsert_settlement(self, setl_data: dict) -> tuple[RazorpaySettlement, bool | None]:
         """Upserts a settlement based on settlement_id unique constraint.
 
@@ -59,6 +73,10 @@ class SettlementRepository:
         if existing:
             if await self.session.scalar(
                 self.frozen_settlement_ids().where(ReconciliationLog.rzp_settlement_id == existing.id).limit(1)
+            ) or await self.session.scalar(
+                self.frozen_leg_settlement_ids()
+                .where(ReconciliationLogSettlement.rzp_settlement_id == existing.id)
+                .limit(1)
             ):
                 logger.warning("settlement_update_skipped_batch_locked", settlement_id=existing.settlement_id)
                 return existing, None
@@ -111,7 +129,15 @@ class SettlementRepository:
             .where(ReconciliationLog.batch_id == batch_id, ReconciliationLog.superseded.is_(False))
             .distinct()
         )
-        totals = await self.get_processed_refund_totals(set(ids))
+        # The other payouts of batched matches count too.
+        leg_ids = await self.session.scalars(
+            select(RazorpaySettlement.settlement_id)
+            .join(ReconciliationLogSettlement, ReconciliationLogSettlement.rzp_settlement_id == RazorpaySettlement.id)
+            .join(ReconciliationLog, ReconciliationLog.id == ReconciliationLogSettlement.reconciliation_log_id)
+            .where(ReconciliationLog.batch_id == batch_id, ReconciliationLog.superseded.is_(False))
+            .distinct()
+        )
+        totals = await self.get_processed_refund_totals({*ids, *leg_ids})
         return {settlement_id: str(amount) for settlement_id, amount in totals.items()}
 
     async def get_linked_refund_ids(self, refund_ids: list[str]) -> set[str]:

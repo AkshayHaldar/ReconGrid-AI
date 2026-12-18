@@ -123,6 +123,8 @@ async def test_exports_do_not_truncate_over_ten_thousand_rows(monkeypatch):
         )
         for i in range(total_rows)
     ]
+    for synthetic_log in synthetic_logs:  # ORM logs expose their payouts through .settlements
+        synthetic_log.settlements = [synthetic_log.rzp_settlement]
 
     class PaginatedStubRepo:
         async def get_active_logs_cursor(

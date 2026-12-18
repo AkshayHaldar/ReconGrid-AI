@@ -116,9 +116,9 @@ def build_tax_schedule(
     schedule = TaxSchedule(batch_id=batch_id)
     seen: set[str] = set()
 
-    for log in logs:
-        setl = log.rzp_settlement
-        if setl is None or setl.id in seen:
+    settlements = (setl for log in logs for setl in log.settlements)  # every payout of a batched match counts
+    for setl in settlements:
+        if setl.id in seen:
             continue
         seen.add(setl.id)
 

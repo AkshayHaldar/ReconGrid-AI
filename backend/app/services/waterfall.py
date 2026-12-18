@@ -111,29 +111,32 @@ def build_fee_waterfall(
         amount = to_decimal(bank.amount)
         signed = -amount if bank.direction.upper() == "DEBIT" else amount
 
-        setl = log.rzp_settlement
-        if setl is None:
+        legs = log.settlements
+        if not legs:
             result.unlinked_records += 1
             result.unlinked_bank_inflow += signed
             continue
 
-        amounts = settlements.get(setl.id)
-        if amounts is None:
-            # Two rows can claim one settlement (a conflict); its figures are still counted once.
-            amounts = settlements[setl.id] = settlement_amounts(setl, refund_totals)
-            result.gross_volume += amounts.gross
-            result.mdr_fees += amounts.fees
-            result.gst_on_fees += amounts.gst
-            result.tds_194o += amounts.actual_tds
-            result.refund_deductions += amounts.refunds
+        row_amounts = []
+        for setl in legs:  # a batched bank credit settles several payouts
+            amounts = settlements.get(setl.id)
+            if amounts is None:
+                # Two rows can claim one settlement (a conflict); its figures are still counted once.
+                amounts = settlements[setl.id] = settlement_amounts(setl, refund_totals)
+                result.gross_volume += amounts.gross
+                result.mdr_fees += amounts.fees
+                result.gst_on_fees += amounts.gst
+                result.tds_194o += amounts.actual_tds
+                result.refund_deductions += amounts.refunds
+            row_amounts.append(amounts)
 
         result.net_bank_inflow += signed
-        counts.gross_volume += STAGE_ROWS["GROSS"](amounts)
-        counts.mdr_fees += STAGE_ROWS["MDR_FEE"](amounts)
-        counts.gst_on_fees += STAGE_ROWS["GST_TAX"](amounts)
-        counts.tds_194o += STAGE_ROWS["TDS_194O"](amounts)
-        counts.refund_deductions += STAGE_ROWS["REFUNDS"](amounts)
-        counts.net_bank_inflow += STAGE_ROWS["NET_CREDIT"](amounts)
+        counts.gross_volume += any(STAGE_ROWS["GROSS"](a) for a in row_amounts)
+        counts.mdr_fees += any(STAGE_ROWS["MDR_FEE"](a) for a in row_amounts)
+        counts.gst_on_fees += any(STAGE_ROWS["GST_TAX"](a) for a in row_amounts)
+        counts.tds_194o += any(STAGE_ROWS["TDS_194O"](a) for a in row_amounts)
+        counts.refund_deductions += any(STAGE_ROWS["REFUNDS"](a) for a in row_amounts)
+        counts.net_bank_inflow += any(STAGE_ROWS["NET_CREDIT"](a) for a in row_amounts)
 
     result.settlement_count = len(settlements)
     result.expected_net_inflow = (
@@ -167,9 +170,8 @@ def stage_settlement_ids(
     counted = STAGE_ROWS[stage]
     seen: set[str] = set()
     ids: set[str] = set()
-    for log in logs:
-        setl = log.rzp_settlement
-        if setl is None or setl.id in seen:
+    for setl in (setl for log in logs for setl in log.settlements):
+        if setl.id in seen:
             continue
         seen.add(setl.id)
         if counted(settlement_amounts(setl, refund_totals)):

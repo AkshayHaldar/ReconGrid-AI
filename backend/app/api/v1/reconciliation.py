@@ -89,6 +89,7 @@ def _map_log_to_item(log: ReconciliationLog) -> ReconciliationRecordItem:
         bank_direction=bank.direction if bank else "CREDIT",
         rzp_settlement_db_id=rzp.id if rzp else None,
         rzp_settlement_id=rzp.settlement_id if rzp else None,
+        rzp_settlement_ids=[leg.settlement_id for leg in log.settlements],
         rzp_amount=to_decimal(rzp.amount) if rzp else None,
         rzp_gross_amount=to_decimal(rzp.gross_amount) if rzp else None,
         rzp_fees=to_decimal(rzp.fees) if rzp else None,
@@ -279,7 +280,7 @@ async def get_reconciliation_records(
             settlement_ids=stage_settlements,
         )
     records = [_map_log_to_item(l) for l in logs]
-    settlement_ids = {r.rzp_settlement_id for r in records if r.rzp_settlement_id}
+    settlement_ids = {setl_id for r in records for setl_id in r.rzp_settlement_ids}
     if settlement_ids:
         adjustments: dict[str, list[SettlementAdjustmentItem]] = {}
         for row in effective_rows(await AdjustmentRepository(db).list_for_settlements(settlement_ids)):
@@ -293,7 +294,9 @@ async def get_reconciliation_records(
                 )
             )
         for record in records:
-            record.rzp_adjustments = adjustments.get(record.rzp_settlement_id or "", [])
+            record.rzp_adjustments = [
+                adjustment for setl_id in record.rzp_settlement_ids for adjustment in adjustments.get(setl_id, [])
+            ]
 
     return ApiResponse.ok(
         ReconciliationRecordListResponse(
@@ -779,7 +782,7 @@ async def _logs_and_refund_totals(db: AsyncSession, batch_id: str) -> tuple[list
     """Every active log of the batch and the processed refunds of the settlements they reference."""
     repo = ReconciliationRepository(db)
     logs = await _all_active_logs(repo, batch_id)
-    settlement_ids = {log.rzp_settlement.settlement_id for log in logs if log.rzp_settlement is not None}
+    settlement_ids = {setl.settlement_id for log in logs for setl in log.settlements}
     locked = await repo.get_locked_batch(batch_id)
     if locked is not None:
         # A refund that arrives after sign-off must not change the signed-off figures.
