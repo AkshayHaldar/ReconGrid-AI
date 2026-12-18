@@ -9,7 +9,10 @@ import pytest
 from app.utils.pdf_parser import BankPdfParser
 
 
-@pytest.mark.parametrize("date", ["2026-08-24", "2026/08/24", "24/08/2026", "24-08-26", "24 Aug 2026"])
+@pytest.mark.parametrize(
+    "date",
+    ["2026-08-24", "2026/08/24", "24/08/2026", "24-08-26", "24 Aug 2026", "24-Aug-2026", "24/Aug/26"],
+)
 def test_table_date_formats(date):
     page = SimpleNamespace(
         extract_tables=lambda: [
@@ -28,7 +31,10 @@ def test_table_date_formats(date):
     assert rows[0]["direction"] == "CREDIT"
 
 
-@pytest.mark.parametrize("date", ["2026-08-24", "2026/08/24", "24/08/2026", "24-08-26", "24 Aug 2026"])
+@pytest.mark.parametrize(
+    "date",
+    ["2026-08-24", "2026/08/24", "24/08/2026", "24-08-26", "24 Aug 2026", "24-Aug-2026", "24/Aug/26", "24-Aug-26"],
+)
 def test_text_date_formats(date):
     rows = BankPdfParser._extract_from_text_lines(f"{date} CMS002938491801 100.00 DR", 1)
 

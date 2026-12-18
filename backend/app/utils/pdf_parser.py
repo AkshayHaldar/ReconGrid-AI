@@ -95,7 +95,7 @@ class BankPdfParser:
     BALANCE_HEADER = re.compile(r"(balance|bal|closing\s*balance)", re.IGNORECASE)
 
     DATE_LINE_REGEX = re.compile(
-        r"^(\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}|\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4}|\d{1,2}\s+[A-Za-z]{3}\s+\d{2,4})"
+        r"^(\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}|\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4}|\d{1,2}[\/\-\s]+[A-Za-z]{3,9}[\/\-\s]+\d{2,4})"
     )
 
     @classmethod
@@ -163,9 +163,11 @@ class BankPdfParser:
 
         try:
             with pdfplumber.open(io.BytesIO(decrypted_bytes)) as pdf:
-                # 1. Try table extraction across all pages
+                # 1. Try table extraction across all pages. Banks usually print the column
+                # headers on page 1 only, so the header layout is carried to later pages.
+                header_state: dict[str, Any] = {}
                 for page_idx, page in enumerate(pdf.pages, start=1):
-                    page_rows = cls._extract_tables_from_page(page, page_idx)
+                    page_rows = cls._extract_tables_from_page(page, page_idx, header_state)
                     parsed_rows.extend(page_rows)
 
                 # 2. If table extraction yielded nothing, try text line extraction
@@ -192,15 +194,27 @@ class BankPdfParser:
         return parsed_rows
 
     @classmethod
-    def _extract_tables_from_page(cls, page: pdfplumber.page.Page, page_idx: int) -> list[dict[str, Any]]:
-        """Extracts and normalizes transactions from tables on a PDF page."""
+    def _extract_tables_from_page(
+        cls,
+        page: pdfplumber.page.Page,
+        page_idx: int,
+        header_state: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Extracts and normalizes transactions from tables on a PDF page.
+
+        ``header_state`` carries the last seen header layout (``map`` and ``width``) and the
+        last transaction (``last_row``) from page to page, so tables that continue without a
+        repeated header are still read and a wrapped narration at the top of a page is merged.
+        """
+        if header_state is None:
+            header_state = {}
         results: list[dict[str, Any]] = []
         tables = page.extract_tables()
         if not tables:
             return results
 
         for table in tables:
-            if not table or len(table) < 2:
+            if not table:
                 continue
 
             # Find header index and header map
@@ -217,7 +231,14 @@ class BankPdfParser:
                     header_map = mapping
                     break
 
-            if header_idx == -1:
+            if header_idx != -1:
+                header_state["map"] = header_map
+                header_state["width"] = len(table[header_idx])
+                header_state["last_row"] = None
+            elif header_state.get("map") and len(table[0] or []) == header_state["width"]:
+                # Continuation table without a header row: reuse the layout of the last header
+                header_map = header_state["map"]
+            else:
                 continue
 
             # Parse data rows below the header
@@ -231,6 +252,7 @@ class BankPdfParser:
                 date_idx = header_map.get("date")
                 raw_date = clean_cells[date_idx] if (date_idx is not None and date_idx < len(clean_cells)) else ""
                 if not raw_date:
+                    cls._merge_wrapped_cells(header_state.get("last_row"), clean_cells, header_map)
                     continue
 
                 try:
@@ -296,24 +318,60 @@ class BankPdfParser:
                             "raw_csv_row": raw_csv_row,
                         }
                     )
+                    header_state["last_row"] = None
                     continue
 
                 row_hash = compute_row_hash(parsed_date, amount, direction, utr, description)
 
-                results.append(
-                    {
-                        "row_index": len(results) + 1,
-                        "row_hash": row_hash,
-                        "date": parsed_date,
-                        "amount": amount,
-                        "direction": direction,
-                        "utr": utr if utr else None,
-                        "description": description,
-                        "raw_csv_row": raw_csv_row,
-                    }
-                )
+                transaction = {
+                    "row_index": len(results) + 1,
+                    "row_hash": row_hash,
+                    "date": parsed_date,
+                    "amount": amount,
+                    "direction": direction,
+                    "utr": utr if utr else None,
+                    "description": description,
+                    "raw_csv_row": raw_csv_row,
+                }
+                results.append(transaction)
+                header_state["last_row"] = transaction
 
         return results
+
+    @classmethod
+    def _merge_wrapped_cells(
+        cls, transaction: dict[str, Any] | None, clean_cells: list[str], header_map: dict[str, int]
+    ) -> None:
+        """Appends a wrapped narration or reference row (empty date, no amount) to the previous transaction.
+
+        The UTR and ``row_hash`` are recomputed from the merged text, so a transaction hashes the
+        same whether or not the bank wrapped its narration across lines.
+        """
+        if transaction is None:
+            return
+
+        def cell(field: str) -> str:
+            idx = header_map.get(field)
+            return clean_cells[idx] if idx is not None and idx < len(clean_cells) else ""
+
+        if cell("withdrawal") or cell("deposit") or cell("amount"):
+            return
+        extra_narration, extra_ref = cell("narration"), cell("ref")
+        if not extra_narration and not extra_ref:
+            return
+
+        raw = transaction["raw_csv_row"]
+        description = " ".join(part for part in (transaction["description"], extra_narration) if part)
+        # A reference cell that wraps is split mid-token, so its parts are joined without a space
+        raw_ref = f"{raw['ref']}{extra_ref}"
+        utr = extract_utr_from_text(description) if is_placeholder_ref(raw_ref) else raw_ref
+        raw["description"] = description
+        raw["ref"] = raw_ref
+        transaction["description"] = description
+        transaction["utr"] = utr if utr else None
+        transaction["row_hash"] = compute_row_hash(
+            transaction["date"], transaction["amount"], transaction["direction"], utr, description
+        )
 
     @classmethod
     def _map_table_headers(cls, headers: list[str]) -> dict[str, int]:
