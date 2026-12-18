@@ -8,6 +8,7 @@ import hmac
 import json
 import re
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
@@ -30,7 +31,7 @@ from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.services.batch_lock import ensure_batch_unlocked
 from app.services.diagnostics import DiagnosticResult, DiagnosticsService
-from app.utils.fuzzy import is_fuzzy_match
+from app.utils.fuzzy import is_fuzzy_match, normalize_descriptor
 from app.utils.money import format_inr, is_amount_matching, to_decimal
 
 
@@ -87,10 +88,11 @@ def _diff_seconds(dt1: datetime | date | None, dt2: datetime | date | None) -> f
 
 
 class _SettlementEntry:
-    __slots__ = ("amount", "desc_tokens", "gross", "norm_desc", "norm_utr", "s", "settlement_id", "ts", "utr")
+    __slots__ = ("amount", "desc_tokens", "gross", "norm_desc", "norm_utr", "pos", "s", "settlement_id", "ts", "utr")
 
-    def __init__(self, s: RazorpaySettlement):
+    def __init__(self, s: RazorpaySettlement, pos: int = 0):
         self.s = s
+        self.pos = pos  # position in the input order: the tie-break for every scan below
         self.settlement_id = s.settlement_id
         clean_utr = s.utr.strip().upper() if s.utr else ""
         self.utr = clean_utr
@@ -99,10 +101,90 @@ class _SettlementEntry:
         self.amount = to_decimal(s.amount)
         self.gross = to_decimal(s.gross_amount)
         raw_desc = s.raw_payload.get("description", "") or s.settlement_id or s.utr or ""
-        from app.utils.fuzzy import normalize_descriptor
-
         self.norm_desc = normalize_descriptor(raw_desc)
         self.desc_tokens = set(self.norm_desc.split()) if self.norm_desc else set()
+
+
+_UTR_GRAM = 6  # Tier 1.5 only matches references of at least this many characters (see the entropy note there)
+_WINDOW_PAD_SECONDS = 1.0
+
+
+class _SettlementIndex:
+    """Per-batch lookup structures that replace the O(settlements) scans of Tiers 0, 1.5, 2 and 3b.
+
+    Every method returns a superset narrowed by an index and then re-applies the original predicate, so the
+    result is exactly what a scan over the settlements in input order would give. Callers keep the original
+    tie-break (input order, `pos`) by sorting on it.
+    """
+
+    def __init__(self, entries: Sequence[_SettlementEntry]):
+        self._by_ts = sorted(entries, key=lambda e: (e.ts, e.pos))
+        self._ts = [e.ts for e in self._by_ts]
+
+        self._token_postings: dict[str, list[_SettlementEntry]] = {}
+        for entry in entries:
+            for token in entry.desc_tokens:
+                self._token_postings.setdefault(token, []).append(entry)
+
+        # Tier 1.5: one row per distinct settlement UTR, in first-seen order (the order the scan used).
+        self._utr_rows: list[tuple[str, str, list[RazorpaySettlement]]] = []
+        row_of_utr: dict[str, int] = {}
+        for entry in entries:
+            if not entry.utr:
+                continue
+            if entry.utr not in row_of_utr:
+                row_of_utr[entry.utr] = len(self._utr_rows)
+                self._utr_rows.append((entry.utr, _normalize_utr(entry.utr), []))
+            self._utr_rows[row_of_utr[entry.utr]][2].append(entry.s)
+
+        # Any bank reference `su` (>= 6 chars) inside a settlement reference `t` shares its first 6 characters
+        # with one of t's 6-grams, and any `t` (>= 6 chars) inside `su` starts at one of su's 6-grams.
+        # References shorter than 6 characters cannot be indexed that way and stay in a short list.
+        self._grams: dict[str, list[int]] = {}
+        self._prefixes: dict[str, list[int]] = {}
+        self._short_rows: list[int] = []
+        for row, (s_utr, s_norm, _) in enumerate(self._utr_rows):
+            is_short = False
+            for ref in {s_utr, s_norm}:
+                if not ref:
+                    continue
+                if len(ref) < _UTR_GRAM:
+                    is_short = True
+                    continue
+                self._prefixes.setdefault(ref[:_UTR_GRAM], []).append(row)
+                for gram in {ref[i : i + _UTR_GRAM] for i in range(len(ref) - _UTR_GRAM + 1)}:
+                    self._grams.setdefault(gram, []).append(row)
+            if is_short:
+                self._short_rows.append(row)
+
+    def within(self, tx_ts: float, seconds: float) -> list[_SettlementEntry]:
+        """Settlements with |tx_ts - ts| <= seconds, in timestamp order (bisect, then the exact comparison)."""
+        lo = bisect_left(self._ts, tx_ts - seconds - _WINDOW_PAD_SECONDS)
+        hi = bisect_right(self._ts, tx_ts + seconds + _WINDOW_PAD_SECONDS)
+        return [e for e in self._by_ts[lo:hi] if abs(tx_ts - e.ts) <= seconds]
+
+    def with_shared_token(self, tokens: set[str], tx_ts: float, seconds: float) -> list[_SettlementEntry]:
+        """Settlements inside the window whose descriptor shares a token with `tokens`, in input order."""
+        found: dict[int, _SettlementEntry] = {}
+        for token in tokens:
+            for entry in self._token_postings.get(token, ()):
+                if entry.pos not in found and abs(tx_ts - entry.ts) <= seconds:
+                    found[entry.pos] = entry
+        return [found[pos] for pos in sorted(found)]
+
+    def first_utr_substring_match(self, search_utrs: Sequence[str]) -> tuple[str, str, list[RazorpaySettlement]] | None:
+        """First settlement UTR (in input order) that contains, or is contained in, one of `search_utrs`."""
+        rows: set[int] = set(self._short_rows)
+        for su in search_utrs:
+            rows.update(self._grams.get(su[:_UTR_GRAM], ()))
+            for i in range(len(su) - _UTR_GRAM + 1):
+                rows.update(self._prefixes.get(su[i : i + _UTR_GRAM], ()))
+        for row in sorted(rows):
+            s_utr, s_norm, candidates = self._utr_rows[row]
+            for su in search_utrs:
+                if (su in s_utr) or (s_utr in su) or (s_norm and su in s_norm) or (s_norm and s_norm in su):
+                    return s_utr, s_norm, candidates
+        return None
 
 
 class ReconciliationEngine:
@@ -141,7 +223,8 @@ class ReconciliationEngine:
                 )
 
             # Precompute settlement cache entries
-            settlement_entries = [_SettlementEntry(s) for s in settlements]
+            settlement_entries = [_SettlementEntry(s, pos) for pos, s in enumerate(settlements)]
+            index = _SettlementIndex(settlement_entries)
 
             # Map settlements by UTR, DB ID, and settlement_id for fast deterministic lookup
             settlements_by_utr: dict[str, list[RazorpaySettlement]] = {}
@@ -157,10 +240,6 @@ class ReconciliationEngine:
                     settlements_by_utr.setdefault(entry.utr, []).append(s)
                     if entry.norm_utr:
                         settlements_by_norm_utr.setdefault(entry.norm_utr, []).append(s)
-
-            precomputed_settlement_utrs = [
-                (s_utr, _normalize_utr(s_utr), s_cands) for s_utr, s_cands in settlements_by_utr.items()
-            ]
 
             # Retrieve prior active statuses for bank transactions in batch via fast status map
             prev_status_map = await self.recon_repo.get_active_status_map(batch_id=batch_id)
@@ -270,42 +349,30 @@ class ReconciliationEngine:
                 if not candidate and (bank_utr or norm_bank_utr):
                     search_utrs = [u for u in [bank_utr, norm_bank_utr] if u and len(u) >= 6]
                     if search_utrs:
-                        for s_utr, s_norm, s_candidates in precomputed_settlement_utrs:
-                            is_match = False
-                            for su in search_utrs:
-                                if (
-                                    (su in s_utr)
-                                    or (s_utr in su)
-                                    or (s_norm and su in s_norm)
-                                    or (s_norm and s_norm in su)
-                                ):
-                                    is_match = True
-                                    break
-                            if is_match:
-                                candidate, diag_eval = _pick_best_candidate(s_candidates)
-                                if is_amount_matching(bank_amount, to_decimal(candidate.amount), tolerance):
-                                    tier = "TIER_1"
-                                    status = "SUGGESTED"
-                                    diagnostic_type = "EXACT_MATCH"
-                                    confidence = 0.98
-                                    matched_tier_metric = "tier1_5"
-                                    note = f"Tier 1.5 UTR reference substring match ({bank_utr} ~ {s_utr}) and amount {format_inr(bank_amount)}. Flagged as SUGGESTED for verification."
-                                else:
-                                    tier = "TIER_3"
-                                    diag = diag_eval or evaluate(bank_tx, candidate)
-                                    status = diag.match_status
-                                    diagnostic_type = diag.diagnostic_type
-                                    delta = diag.delta_amount
-                                    if status == "MATCHED":
-                                        matched_tier_metric = "tier3"
-                                    note = f"Tier 3 diagnostic on UTR ({bank_utr} ~ {s_utr}): {diag.diagnostic_note}"
-                                break
+                        utr_hit = index.first_utr_substring_match(search_utrs)
+                        if utr_hit:
+                            s_utr, _s_norm, s_candidates = utr_hit
+                            candidate, diag_eval = _pick_best_candidate(s_candidates)
+                            if is_amount_matching(bank_amount, to_decimal(candidate.amount), tolerance):
+                                tier = "TIER_1"
+                                status = "SUGGESTED"
+                                diagnostic_type = "EXACT_MATCH"
+                                confidence = 0.98
+                                matched_tier_metric = "tier1_5"
+                                note = f"Tier 1.5 UTR reference substring match ({bank_utr} ~ {s_utr}) and amount {format_inr(bank_amount)}. Flagged as SUGGESTED for verification."
+                            else:
+                                tier = "TIER_3"
+                                diag = diag_eval or evaluate(bank_tx, candidate)
+                                status = diag.match_status
+                                diagnostic_type = diag.diagnostic_type
+                                delta = diag.delta_amount
+                                if status == "MATCHED":
+                                    matched_tier_metric = "tier3"
+                                note = f"Tier 3 diagnostic on UTR ({bank_utr} ~ {s_utr}): {diag.diagnostic_note}"
 
                 # --- TIER 2: Fuzzy Match on Descriptor Text ---
                 if not candidate and bank_tx.description:
                     with tracer.start_as_current_span("recon.tier2_fuzzy_similarity"):
-                        from app.utils.fuzzy import normalize_descriptor
-
                         tx_desc_norm = normalize_descriptor(bank_tx.description)
                         tx_tokens = set(tx_desc_norm.split()) if tx_desc_norm else set()
 
@@ -313,12 +380,8 @@ class ReconciliationEngine:
                             best_match: RazorpaySettlement | None = None
                             best_score = 0.0
 
-                            for entry in settlement_entries:
+                            for entry in index.with_shared_token(tx_tokens, tx_ts, 10 * 86400):
                                 if entry.settlement_id in matched_settlement_ids:
-                                    continue
-                                if abs(tx_ts - entry.ts) > 10 * 86400:
-                                    continue
-                                if not (tx_tokens & entry.desc_tokens):
                                     continue
                                 matched, score = is_fuzzy_match(
                                     bank_tx.description,
@@ -346,21 +409,21 @@ class ReconciliationEngine:
                 if not candidate:
                     date_window_sec = 3 * 86400  # ±3 days (72 hours)
                     date_candidates = []
-                    for entry in settlement_entries:
+                    # Input order decides ties between settlements the same distance from the bank row.
+                    for entry in sorted(index.within(tx_ts, date_window_sec), key=lambda e: e.pos):
                         if entry.settlement_id in matched_settlement_ids:
                             continue
                         time_diff = abs(tx_ts - entry.ts)
-                        if time_diff <= date_window_sec:
-                            s_amt = entry.amount
-                            s_gross = entry.gross
-                            if is_amount_matching(bank_amount, s_amt, tolerance) or (
-                                s_gross > Decimal("0.00") and is_amount_matching(bank_amount, s_gross, tolerance)
-                            ):
+                        s_amt = entry.amount
+                        s_gross = entry.gross
+                        if is_amount_matching(bank_amount, s_amt, tolerance) or (
+                            s_gross > Decimal("0.00") and is_amount_matching(bank_amount, s_gross, tolerance)
+                        ):
+                            date_candidates.append((time_diff, entry.s))
+                        elif bank_amount <= (s_gross if s_gross > Decimal("0.00") else s_amt) + tolerance:
+                            diag = evaluate(bank_tx, entry.s)
+                            if diag.match_status == "MATCHED":
                                 date_candidates.append((time_diff, entry.s))
-                            elif bank_amount <= (s_gross if s_gross > Decimal("0.00") else s_amt) + tolerance:
-                                diag = evaluate(bank_tx, entry.s)
-                                if diag.match_status == "MATCHED":
-                                    date_candidates.append((time_diff, entry.s))
 
                     if date_candidates:
                         date_candidates.sort(key=lambda x: x[0])
@@ -381,15 +444,13 @@ class ReconciliationEngine:
                 # Triplets (k=3): O(N^2) bounded two-pointer scan on top 20 candidates.
                 if not candidate and bank_amount > Decimal("0.00"):
                     with tracer.start_as_current_span("recon.tier3b_subset_sum"):
-                        window_setls = [
-                            entry.s
-                            for entry in settlement_entries
-                            if entry.settlement_id not in matched_settlement_ids
-                            and entry.amount < bank_amount
-                            and abs(tx_ts - entry.ts) <= 4 * 86400
+                        window_entries = [
+                            entry
+                            for entry in index.within(tx_ts, 4 * 86400)
+                            if entry.settlement_id not in matched_settlement_ids and entry.amount < bank_amount
                         ]
-                        window_setls.sort(key=lambda s: abs(tx_ts - _to_utc_timestamp(s.settlement_created_at)))
-                        window_candidates = window_setls[:40]
+                        window_entries.sort(key=lambda e: (abs(tx_ts - e.ts), e.pos))
+                        window_candidates = [entry.s for entry in window_entries[:40]]
 
                         # 1. Pairs (k=2): Two-pointer scan on amount-sorted candidates
                         if len(window_candidates) >= 2:
