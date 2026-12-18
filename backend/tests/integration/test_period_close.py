@@ -671,14 +671,14 @@ def test_alembic_0003_creates_and_drops_reconciliation_batches(tmp_path):
     assert columns() == []
 
 
-def test_alembic_0004_creates_and_drops_batch_run_metrics(tmp_path):
+def test_alembic_0005_creates_and_drops_batch_run_metrics(tmp_path):
     import os
     import sqlite3
     import subprocess
     import sys
 
     backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    db_file = tmp_path / "migrate_0004.db"
+    db_file = tmp_path / "migrate_0005.db"
     env = {**os.environ, "DATABASE_URL": f"sqlite+aiosqlite:///{db_file}"}
 
     def alembic(*args):
@@ -692,5 +692,5 @@ def test_alembic_0004_creates_and_drops_batch_run_metrics(tmp_path):
 
     alembic("upgrade", "head")
     assert columns() == ["batch_id", "processing_time_seconds", "rows_processed", "created_at", "updated_at"]
-    alembic("downgrade", "0003")
+    alembic("downgrade", "0004_razorpay_adjustments")
     assert columns() == []
