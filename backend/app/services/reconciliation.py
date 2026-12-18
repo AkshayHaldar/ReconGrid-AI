@@ -194,7 +194,11 @@ class ReconciliationEngine:
                         continue
                     prior_claims.setdefault(settlement.settlement_id, []).append(claim)
                     if claim.match_status in ("MATCHED", "CONFLICT"):
-                        matched_settlement_ids.add(settlement.settlement_id)
+                        # A batched match holds every one of its payouts, not only the first.
+                        for leg_id in claim.settlement_db_ids:
+                            leg = settlements_by_db_id.get(leg_id)
+                            if leg is not None:
+                                matched_settlement_ids.add(leg.settlement_id)
 
             recon_total_rows_processed.inc(len(bank_transactions))
             # Prioritize previously pending transactions so they match newly arrived settlements first.
@@ -217,6 +221,7 @@ class ReconciliationEngine:
                 norm_bank_utr = _normalize_utr(bank_utr) if bank_utr else ""
                 tx_ts = _to_utc_timestamp(bank_tx.date)
                 candidate: RazorpaySettlement | None = None
+                batched_legs: list[RazorpaySettlement] = []  # every payout of a Tier 3b match
                 tier: str = "TIER_3"
                 status: str = "EXCEPTION"
                 diagnostic_type: str = "UNRESOLVED"
@@ -419,6 +424,7 @@ class ReconciliationEngine:
                                 if is_amount_matching(bank_amount, combined, tolerance):
                                     s1, s2 = s_left, s_right
                                     candidate = s1
+                                    batched_legs = [s1, s2]
                                     tier = "TIER_3"
                                     status = "MATCHED"
                                     diagnostic_type = "BATCHED_SETTLEMENT"
@@ -453,6 +459,7 @@ class ReconciliationEngine:
                                     if is_amount_matching(bank_amount, combined, tolerance):
                                         s1, s2, s3 = s_i, s_left, s_right
                                         candidate = s1
+                                        batched_legs = [s1, s2, s3]
                                         tier = "TIER_3"
                                         status = "MATCHED"
                                         diagnostic_type = "BATCHED_SETTLEMENT"
@@ -523,6 +530,7 @@ class ReconciliationEngine:
                     diagnostic_type = "UNRESOLVED"
                     confidence = None
                     matched_tier_metric = None
+                    batched_legs = []
                     delta = bank_amount
                     note = (
                         f"Razorpay reports settlement {candidate.settlement_id} as failed. Confirm whether the "
@@ -540,6 +548,7 @@ class ReconciliationEngine:
                         "batch_id": batch_id,
                         "bank_tx_id": bank_tx.id,
                         "rzp_settlement_id": candidate.id if candidate else None,
+                        "settlement_ids": [leg.id for leg in batched_legs],
                         "match_status": status,
                         "match_tier": tier,
                         "confidence_score": confidence,
@@ -578,6 +587,7 @@ class ReconciliationEngine:
                             "batch_id": batch_id,
                             "bank_tx_id": claim.bank_tx_id,
                             "rzp_settlement_id": claim.rzp_settlement_id,
+                            "settlement_ids": claim.settlement_db_ids,
                             "match_status": "CONFLICT",
                             "match_tier": claim.match_tier,
                             "confidence_score": 0.50,

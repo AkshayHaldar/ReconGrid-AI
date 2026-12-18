@@ -67,12 +67,15 @@ def build_voucher_lines(
     bank, rzp = log.bank_transaction, log.rzp_settlement
     if log.match_status != "MATCHED" or bank is None or rzp is None:
         return None
+    legs = log.settlements
     bank_amount = to_decimal(bank.amount)
     if bank.direction == "DEBIT":
         # Money left the bank. Fees, GST and TDS belong to the voucher of the original payout.
         return [(clearing_ledger, bank_amount)], (bank_ledger, bank_amount)
-    gross = to_decimal(rzp.gross_amount) or to_decimal(rzp.amount)
-    fee, tax = to_decimal(rzp.fees), to_decimal(rzp.tax)
+    # A batched credit settles several payouts: one voucher carries the sum of all of them.
+    gross = sum((to_decimal(leg.gross_amount) or to_decimal(leg.amount) for leg in legs), ZERO)
+    fee = sum((to_decimal(leg.fees) for leg in legs), ZERO)
+    tax = sum((to_decimal(leg.tax) for leg in legs), ZERO)
     has_tds = log.diagnostic_type == "TDS_194O_DEDUCTION" or (
         log.diagnostic_type == "REFUND_ADJUSTED" and "TDS" in (log.diagnostic_note or "").upper()
     )
@@ -157,7 +160,8 @@ def build_tally_xml(
         ET.SubElement(voucher, "VOUCHERTYPENAME").text = "Journal"
         ET.SubElement(voucher, "VOUCHERNUMBER").text = setl_id
         kind = "reversal" if log.bank_transaction.direction == "DEBIT" else "settlement"
-        ET.SubElement(voucher, "NARRATION").text = f"Razorpay {kind} {setl_id} UTR {log.bank_transaction.utr or 'N/A'}"
+        paid = " + ".join(leg.settlement_id for leg in log.settlements)
+        ET.SubElement(voucher, "NARRATION").text = f"Razorpay {kind} {paid} UTR {log.bank_transaction.utr or 'N/A'}"
         for ledger, amount in debits:
             _ledger_entry(voucher, ledger, amount, debit=True)
         _ledger_entry(voucher, credit[0], credit[1], debit=False)
