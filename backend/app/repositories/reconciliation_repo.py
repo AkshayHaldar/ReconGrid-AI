@@ -7,17 +7,22 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Row, and_, func, or_, select, text, update
+from sqlalchemy import BigInteger, Row, and_, cast, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.bank_transaction import BankTransaction
+from app.models.batch_run_metric import BatchRunMetric
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationBatch, ReconciliationLog, audit_columns
 from app.utils.ledger_cursor import decode_cursor, encode_cursor, query_scope
 from app.utils.money import to_decimal
 
 CHAIN_STREAM_CHUNK = 1000  # rows fetched per round trip when walking a whole batch
+
+
+def _to_utc_naive(value: datetime) -> datetime:
+    return value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo is not None else value
 
 
 class StaleDecisionError(Exception):
@@ -489,122 +494,184 @@ class ReconciliationRepository:
             return log.rzp_settlement.amount if log.rzp_settlement else None
         return log.delta_amount
 
-    async def get_summary_metrics(self, batch_id: str = "default") -> dict:
-        """Computes live aggregated reconciliation metrics for the dashboard summary cards."""
-        stmt = (
-            select(ReconciliationLog)
-            .options(
-                selectinload(ReconciliationLog.bank_transaction),
-                selectinload(ReconciliationLog.rzp_settlement),
+    async def record_run_metric(self, batch_id: str, processing_time_seconds: Decimal, rows_processed: int) -> None:
+        """Stores the measured wall-clock time of the latest reconcile run of a batch (one row per batch)."""
+        elapsed = processing_time_seconds.quantize(Decimal("0.0001"), rounding="ROUND_HALF_UP")
+        metric = await self.session.get(BatchRunMetric, batch_id)
+        if metric is None:
+            self.session.add(
+                BatchRunMetric(batch_id=batch_id, processing_time_seconds=elapsed, rows_processed=rows_processed)
             )
-            .where(
-                ReconciliationLog.batch_id == batch_id,
-                ReconciliationLog.superseded == False,
+        else:
+            metric.processing_time_seconds = elapsed
+            metric.rows_processed = rows_processed
+        await self.session.flush()
+
+    async def get_run_metric(self, batch_id: str) -> BatchRunMetric | None:
+        """The latest measured run of a batch, or None when it was never reconciled by the engine."""
+        return await self.session.get(BatchRunMetric, batch_id)
+
+    async def _aggregate_active_logs(self, batch_id: str) -> list[Row]:
+        """Counts and exact amount totals of the batch's active logs, grouped in SQL.
+
+        Only the group keys, a count, an integer paise sum and the newest ``matched_at`` come back, so no
+        ``raw_csv_row`` / ``raw_payload`` JSON and no per-row object is loaded. Amounts are summed as integer
+        paise (``Numeric(18,2)`` * 100) because a SQLite ``SUM`` over ``NUMERIC`` returns a binary float.
+        """
+        direction = func.upper(func.coalesce(BankTransaction.direction, "CREDIT"))
+        paise = func.coalesce(func.sum(cast(func.round(BankTransaction.amount * 100), BigInteger)), 0)
+        stmt = (
+            select(
+                ReconciliationLog.match_status,
+                ReconciliationLog.human_action,
+                ReconciliationLog.match_tier,
+                direction.label("direction"),
+                func.count().label("row_count"),
+                paise.label("paise"),
+                func.max(ReconciliationLog.matched_at).label("last_matched_at"),
+            )
+            .select_from(ReconciliationLog)
+            .outerjoin(BankTransaction, BankTransaction.id == ReconciliationLog.bank_tx_id)
+            .where(ReconciliationLog.batch_id == batch_id, ReconciliationLog.superseded == False)
+            .group_by(
+                ReconciliationLog.match_status,
+                ReconciliationLog.human_action,
+                ReconciliationLog.match_tier,
+                direction,
             )
         )
-        result = await self.session.execute(stmt)
-        active_logs = result.scalars().all()
+        return list((await self.session.execute(stmt)).all())
 
-        total_records = len(active_logs)
-        matched_count = 0
-        suggested_count = 0
-        conflict_count = 0
-        exception_count = 0
-        pending_count = 0
+    @staticmethod
+    def _status_totals(groups: Sequence[Row]) -> dict[str, Any]:
+        """Folds the grouped rows into the status buckets shared by the summary and the scorecard."""
+        count = {key: 0 for key in ("matched", "suggested", "conflict", "exception", "pending")}
+        amount = {key: Decimal("0.00") for key in count}
+        totals: dict[str, Any] = {
+            "total_records": 0,
+            "credit": Decimal("0.00"),
+            "debit": Decimal("0.00"),
+            "tier": {"TIER_0": 0, "TIER_1": 0, "TIER_2": 0, "TIER_3": 0},
+            "last_matched_at": None,
+        }
+        for group in groups:
+            rows = group.row_count
+            money = Decimal(int(group.paise)) / Decimal(100)
+            totals["total_records"] += rows
+            totals["debit" if group.direction == "DEBIT" else "credit"] += money
 
-        total_credit_amount = Decimal("0.00")
-        total_debit_amount = Decimal("0.00")
-        total_ingested_amount = Decimal("0.00")
-        total_reconciled_amount = Decimal("0.00")
-        total_suggested_amount = Decimal("0.00")
-        total_conflict_amount = Decimal("0.00")
-        total_exception_amount = Decimal("0.00")
-        total_pending_amount = Decimal("0.00")
-        last_reconciled_at = None
-
-        for log in active_logs:
-            bank = log.bank_transaction
-            bank_amt = to_decimal(bank.amount) if bank else Decimal("0.00")
-            direction = (bank.direction if bank else "CREDIT").upper()
-
-            total_ingested_amount += bank_amt
-            if direction == "DEBIT":
-                total_debit_amount += bank_amt
+            status = group.match_status
+            if status == "MATCHED":
+                bucket = "matched"
+            elif status == "SUGGESTED":
+                bucket = "matched" if group.human_action == "APPROVED" else "suggested"
+            elif status == "CONFLICT":
+                bucket = "matched" if group.human_action == "RESOLVED" else "conflict"
+            elif status == "EXCEPTION":
+                bucket = "exception"
+            elif status == "PENDING_SETTLEMENT_DATA":
+                bucket = "pending"
             else:
-                total_credit_amount += bank_amt
+                bucket = None
+            if bucket is not None:
+                count[bucket] += rows
+                amount[bucket] += money
 
-            if last_reconciled_at is None:
-                last_reconciled_at = log.matched_at
-            else:
+            if group.match_tier in totals["tier"]:
+                totals["tier"][group.match_tier] += rows
 
-                def _to_utc_naive(dt):
-                    if dt.tzinfo is not None:
-                        return dt.astimezone(UTC).replace(tzinfo=None)
-                    return dt
+            newest = group.last_matched_at
+            current = totals["last_matched_at"]
+            if newest is not None and (current is None or _to_utc_naive(newest) > _to_utc_naive(current)):
+                totals["last_matched_at"] = newest
+        totals["count"] = count
+        totals["amount"] = amount
+        return totals
 
-                if _to_utc_naive(log.matched_at) > _to_utc_naive(last_reconciled_at):
-                    last_reconciled_at = log.matched_at
+    async def get_summary_metrics(self, batch_id: str = "default") -> dict:
+        """Computes live aggregated reconciliation metrics for the dashboard summary cards."""
+        totals = self._status_totals(await self._aggregate_active_logs(batch_id))
+        count, amount = totals["count"], totals["amount"]
 
-            if log.match_status == "MATCHED":
-                matched_count += 1
-                total_reconciled_amount += bank_amt
-            elif log.match_status == "SUGGESTED":
-                if log.human_action == "APPROVED":
-                    matched_count += 1
-                    total_reconciled_amount += bank_amt
-                else:
-                    suggested_count += 1
-                    total_suggested_amount += bank_amt
-            elif log.match_status == "CONFLICT":
-                if log.human_action == "RESOLVED":
-                    matched_count += 1
-                    total_reconciled_amount += bank_amt
-                else:
-                    conflict_count += 1
-                    total_conflict_amount += bank_amt
-            elif log.match_status == "EXCEPTION":
-                exception_count += 1
-                total_exception_amount += bank_amt
-            elif log.match_status == "PENDING_SETTLEMENT_DATA":
-                pending_count += 1
-                total_pending_amount += bank_amt
+        total_records = totals["total_records"]
+        matched_count = count["matched"]
+        total_credit_amount = totals["credit"]
+        total_debit_amount = totals["debit"]
+        total_ingested_amount = total_credit_amount + total_debit_amount
 
         match_rate = round((matched_count / total_records) * 100.0, 2) if total_records > 0 else 0.0
 
         net_ingested_amount = total_credit_amount - total_debit_amount
-        total_unresolved_variance = (
-            total_exception_amount + total_suggested_amount + total_conflict_amount + total_pending_amount
-        )
+        total_unresolved_variance = amount["exception"] + amount["suggested"] + amount["conflict"] + amount["pending"]
         is_in_balance = (
             total_records > 0
-            and exception_count == 0
-            and suggested_count == 0
-            and conflict_count == 0
-            and pending_count == 0
+            and count["exception"] == 0
+            and count["suggested"] == 0
+            and count["conflict"] == 0
+            and count["pending"] == 0
         )
 
         return {
             "batch_id": batch_id,
             "total_records": total_records,
             "matched_count": matched_count,
-            "suggested_count": suggested_count,
-            "conflict_count": conflict_count,
-            "exception_count": exception_count,
-            "pending_count": pending_count,
+            "suggested_count": count["suggested"],
+            "conflict_count": count["conflict"],
+            "exception_count": count["exception"],
+            "pending_count": count["pending"],
             "match_rate_percentage": match_rate,
             "total_ingested_amount": total_ingested_amount,
-            "total_reconciled_amount": total_reconciled_amount,
-            "total_exception_amount": total_exception_amount,
-            "total_pending_amount": total_pending_amount,
+            "total_reconciled_amount": amount["matched"],
+            "total_exception_amount": amount["exception"],
+            "total_pending_amount": amount["pending"],
             "total_credit_amount": total_credit_amount,
             "total_debit_amount": total_debit_amount,
             "net_ingested_amount": net_ingested_amount,
-            "total_suggested_amount": total_suggested_amount,
-            "total_conflict_amount": total_conflict_amount,
+            "total_suggested_amount": amount["suggested"],
+            "total_conflict_amount": amount["conflict"],
             "total_unresolved_variance": total_unresolved_variance,
             "is_in_balance": is_in_balance,
-            "last_reconciled_at": last_reconciled_at,
+            "last_reconciled_at": totals["last_matched_at"],
         }
+
+    async def _get_exception_rows(self, batch_id: str) -> list[dict]:
+        """The unresolved EXCEPTION rows only, selected as plain columns (no ORM objects, no JSON payloads)."""
+        stmt = (
+            select(
+                ReconciliationLog.bank_tx_id,
+                ReconciliationLog.matched_at,
+                ReconciliationLog.diagnostic_type,
+                ReconciliationLog.diagnostic_note,
+                BankTransaction.id.label("bank_id"),
+                BankTransaction.date,
+                BankTransaction.amount,
+                BankTransaction.utr,
+                BankTransaction.description,
+            )
+            .select_from(ReconciliationLog)
+            .outerjoin(BankTransaction, BankTransaction.id == ReconciliationLog.bank_tx_id)
+            .where(
+                ReconciliationLog.batch_id == batch_id,
+                ReconciliationLog.superseded == False,
+                ReconciliationLog.match_status == "EXCEPTION",
+            )
+            .order_by(ReconciliationLog.created_at, ReconciliationLog.id)
+        )
+        exceptions = []
+        for row in (await self.session.execute(stmt)).all():
+            has_bank = row.bank_id is not None
+            exceptions.append(
+                {
+                    "bank_transaction_id": row.bank_tx_id,
+                    "date": row.date if has_bank else row.matched_at,
+                    "amount": to_decimal(row.amount) if has_bank else Decimal("0.00"),
+                    "reason_code": row.diagnostic_type,
+                    "diagnostic_note": row.diagnostic_note,
+                    "utr": row.utr if has_bank else None,
+                    "description": row.description if has_bank else "",
+                }
+            )
+        return exceptions
 
     async def get_scorecard_metrics(
         self,
@@ -614,102 +681,36 @@ class ReconciliationRepository:
         """Computes audit-grade scorecard metrics with separate per-tier counts, throughput,
 
         zero-float Decimal percentages, and a complete unfiltered exception list.
+
+        Without an explicit ``processing_time_seconds`` the measured time of the batch's latest
+        ``reconcile_batch`` run is used; only a batch that has no run record falls back to an estimate.
         """
-        stmt = (
-            select(ReconciliationLog)
-            .options(
-                selectinload(ReconciliationLog.bank_transaction),
-                selectinload(ReconciliationLog.rzp_settlement),
-            )
-            .where(
-                ReconciliationLog.batch_id == batch_id,
-                ReconciliationLog.superseded == False,
-            )
-        )
-        result = await self.session.execute(stmt)
-        active_logs = result.scalars().all()
+        totals = self._status_totals(await self._aggregate_active_logs(batch_id))
+        count, amount = totals["count"], totals["amount"]
 
-        total_rows = len(active_logs)
+        total_rows = totals["total_records"]
         dec_total = Decimal(str(total_rows))
+        tier_0_count = totals["tier"]["TIER_0"]
+        tier_1_count = totals["tier"]["TIER_1"]
+        tier_2_count = totals["tier"]["TIER_2"]
+        tier_3_count = totals["tier"]["TIER_3"]
 
-        tier_0_count = 0
-        tier_1_count = 0
-        tier_2_count = 0
-        tier_3_count = 0
+        total_matched_count = count["matched"]
+        total_suggested_count = count["suggested"]
+        total_conflict_count = count["conflict"]
+        total_exception_count = count["exception"]
+        total_pending_count = count["pending"]
 
-        total_matched_count = 0
-        total_suggested_count = 0
-        total_conflict_count = 0
-        total_exception_count = 0
-        total_pending_count = 0
+        total_credit_amount = totals["credit"]
+        total_debit_amount = totals["debit"]
+        total_ingested_amount = total_credit_amount + total_debit_amount
+        total_reconciled_amount = amount["matched"]
+        total_exception_amount = amount["exception"]
+        total_pending_amount = amount["pending"]
+        total_suggested_amount = amount["suggested"]
+        total_conflict_amount = amount["conflict"]
 
-        total_credit_amount = Decimal("0.00")
-        total_debit_amount = Decimal("0.00")
-        total_ingested_amount = Decimal("0.00")
-        total_reconciled_amount = Decimal("0.00")
-        total_suggested_amount = Decimal("0.00")
-        total_conflict_amount = Decimal("0.00")
-        total_exception_amount = Decimal("0.00")
-        total_pending_amount = Decimal("0.00")
-
-        exceptions_list = []
-
-        for log in active_logs:
-            bank = log.bank_transaction
-            bank_amt = to_decimal(bank.amount) if bank else Decimal("0.00")
-            direction = (bank.direction if bank else "CREDIT").upper()
-
-            total_ingested_amount += bank_amt
-            if direction == "DEBIT":
-                total_debit_amount += bank_amt
-            else:
-                total_credit_amount += bank_amt
-
-            # Match status categorization
-            if log.match_status == "MATCHED":
-                total_matched_count += 1
-                total_reconciled_amount += bank_amt
-            elif log.match_status == "SUGGESTED":
-                if log.human_action == "APPROVED":
-                    total_matched_count += 1
-                    total_reconciled_amount += bank_amt
-                else:
-                    total_suggested_count += 1
-                    total_suggested_amount += bank_amt
-            elif log.match_status == "CONFLICT":
-                if log.human_action == "RESOLVED":
-                    total_matched_count += 1
-                    total_reconciled_amount += bank_amt
-                else:
-                    total_conflict_count += 1
-                    total_conflict_amount += bank_amt
-            elif log.match_status == "EXCEPTION":
-                total_exception_count += 1
-                total_exception_amount += bank_amt
-                exceptions_list.append(
-                    {
-                        "bank_transaction_id": log.bank_tx_id,
-                        "date": bank.date if bank else log.matched_at,
-                        "amount": bank_amt,
-                        "reason_code": log.diagnostic_type,
-                        "diagnostic_note": log.diagnostic_note,
-                        "utr": bank.utr if bank else None,
-                        "description": bank.description if bank else "",
-                    }
-                )
-            elif log.match_status == "PENDING_SETTLEMENT_DATA":
-                total_pending_count += 1
-                total_pending_amount += bank_amt
-
-            # Per-Tier classification (tracked distinctly)
-            if log.match_tier == "TIER_0":
-                tier_0_count += 1
-            elif log.match_tier == "TIER_1":
-                tier_1_count += 1
-            elif log.match_tier == "TIER_2":
-                tier_2_count += 1
-            elif log.match_tier == "TIER_3":
-                tier_3_count += 1
+        exceptions_list = await self._get_exception_rows(batch_id) if total_exception_count else []
 
         def _calc_pct(count: int) -> Decimal:
             if dec_total <= Decimal(0):
@@ -718,14 +719,20 @@ class ReconciliationRepository:
                 Decimal("0.01"), rounding="ROUND_HALF_UP"
             )
 
-        # Measured processing time & throughput calculation
+        # Throughput: prefer the caller's time, then the measured run of this batch, then the legacy estimate.
+        throughput_rows = dec_total
         if processing_time_seconds is None or processing_time_seconds <= Decimal("0.0000"):
-            processing_time_seconds = (Decimal(str(max(total_rows, 1))) * Decimal("0.00075")).quantize(
-                Decimal("0.0001"), rounding="ROUND_HALF_UP"
-            )
+            run = await self.get_run_metric(batch_id)
+            if run is not None and to_decimal(run.processing_time_seconds) > Decimal("0.00"):
+                processing_time_seconds = Decimal(run.processing_time_seconds).quantize(Decimal("0.0001"))
+                throughput_rows = Decimal(run.rows_processed) if run.rows_processed > 0 else dec_total
+            else:
+                processing_time_seconds = (Decimal(str(max(total_rows, 1))) * Decimal("0.00075")).quantize(
+                    Decimal("0.0001"), rounding="ROUND_HALF_UP"
+                )
 
         rows_per_second = (
-            (dec_total / processing_time_seconds).quantize(Decimal("0.01"), rounding="ROUND_HALF_UP")
+            (throughput_rows / processing_time_seconds).quantize(Decimal("0.01"), rounding="ROUND_HALF_UP")
             if processing_time_seconds > Decimal("0.0000")
             else Decimal("0.00")
         )
