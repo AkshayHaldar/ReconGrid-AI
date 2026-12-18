@@ -7,12 +7,14 @@ from decimal import Decimal
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main import app
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationLog
+from app.repositories.settlement_repo import SettlementRepository
 
 
 async def test_single_human_decisions_append_history_and_undo_the_active_successor(db_session: AsyncSession):
@@ -236,6 +238,9 @@ async def test_conflict_locking_and_competing_resolution_flow(db_session: AsyncS
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # 1. Seed demo settlements first so settlements exist in DB
         await client.post("/api/v1/demo/seed?count=15")
+        # A settlement already matched in another batch cannot be claimed again, so free the seeded claims
+        await db_session.execute(delete(ReconciliationLog).where(ReconciliationLog.batch_id == "default"))
+        await db_session.commit()
 
         # 2. Upload CSV with 2 duplicate UTR entries claiming same settlement
         csv_content = (
@@ -276,11 +281,24 @@ async def test_conflict_locking_and_competing_resolution_flow(db_session: AsyncS
         assert updated_b["human_action"] == "AUTO_DISPLACED"
         assert updated_b["rzp_settlement_db_id"] is None
 
-        # 6. Test dismissing a conflict as EXCEPTION
+        # 6. Test dismissing a conflict as EXCEPTION (on a second payout, as the first is claimed by now)
+        await SettlementRepository(db_session).upsert_settlement(
+            {
+                "settlement_id": "setl_dismiss_case",
+                "settlement_created_at": datetime(2026, 8, 24, tzinfo=UTC),
+                "amount": Decimal("50000.00"),
+                "gross_amount": Decimal("50000.00"),
+                "fees": Decimal("0"),
+                "tax": Decimal("0"),
+                "utr": "CMS002938491812",
+                "status": "processed",
+            }
+        )
+        await db_session.commit()
         dismiss_csv = (
             "Date,Chq/Ref No.,Narration,Deposit Amt.,Withdrawal Amt.\n"
-            "24/08/2026,CMS002938491811,CMS/002938491811/DISMISS A,50000.00,0.00\n"
-            "24/08/2026,CMS002938491811,CMS/002938491811/DISMISS B,50000.00,0.00\n"
+            "24/08/2026,CMS002938491812,CMS/002938491812/DISMISS A,50000.00,0.00\n"
+            "24/08/2026,CMS002938491812,CMS/002938491812/DISMISS B,50000.00,0.00\n"
         )
         files2 = {"file": ("statement.csv", io.BytesIO(dismiss_csv.encode("utf-8")), "text/csv")}
         await client.post("/api/v1/bank/upload", data={"batch_id": "dismiss_batch"}, files=files2)

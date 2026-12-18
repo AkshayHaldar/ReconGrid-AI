@@ -126,6 +126,10 @@ class ReconciliationEngine:
         await self.recon_repo.lock_human_decisions(batch_id)
         with recon_batch_duration_seconds.time():
             t_start = time.perf_counter()
+            # A payout settles into one bank account: skip settlements another batch already claimed.
+            claimed_elsewhere = await self.recon_repo.get_settlement_ids_claimed_in_other_batches(batch_id)
+            if claimed_elsewhere:
+                settlements = [s for s in settlements if s.id not in claimed_elsewhere]
             tolerance = settings.RECONCILIATION_TOLERANCE_INR
             fuzzy_threshold = settings.FUZZY_MATCH_CONFIDENCE_THRESHOLD
             refund_totals = await self.settlement_repo.get_processed_refund_totals(

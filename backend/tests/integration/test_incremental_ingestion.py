@@ -140,8 +140,87 @@ async def test_incremental_upload_does_not_reconcile_identical_rows_in_a_second_
     distinct = (utr, "Second batch transfer", "97640.00")
     await service.ingest_csv(_statement(today, distinct), "second-batch")
     (other,) = await _batch_logs(db_session, "second-batch")
-    assert other.match_status == "MATCHED"
+    # The payout is already claimed by the first batch, so the second batch cannot take it again.
+    assert other.match_status == "PENDING_SETTLEMENT_DATA" and other.rzp_settlement_id is None
     assert original.match_status == "MATCHED" and not original.superseded
+
+
+async def _active_claims(session: AsyncSession, settlement_id: str) -> list[ReconciliationLog]:
+    stmt = select(ReconciliationLog).where(
+        ReconciliationLog.rzp_settlement_id == settlement_id, ReconciliationLog.superseded == False
+    )
+    return list((await session.execute(stmt)).scalars())
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+async def test_settlement_matched_in_one_bank_batch_is_not_matched_in_another(db_session: AsyncSession, incremental):
+    service = IngestionService(db_session)
+    today = datetime.now(UTC)
+    utr = "CMS001"
+    settlement_id = await _only_settlement(service, today, utr)
+
+    await service.ingest_csv(_statement(today, (utr, "HDFC payout", "97640.00")), "hdfc")
+    (hdfc,) = await _batch_logs(db_session, "hdfc")
+    assert hdfc.match_status == "MATCHED" and hdfc.rzp_settlement_id == settlement_id
+
+    # Same UTR (tier 1), then the same amount and date with no UTR (tiers 0 and 2): none may claim it again.
+    for description, reference in (("ICICI payout", utr), ("Razorpay payout", ""), ("ICICI Razorpay", "")):
+        await service.ingest_csv(_statement(today, (reference, description, "97640.00")), "icici")
+    icici = [log for log in await _batch_logs(db_session, "icici") if not log.superseded]
+    assert len(icici) == 3
+    assert all(log.rzp_settlement_id is None for log in icici)
+    assert all(log.match_status == "PENDING_SETTLEMENT_DATA" for log in icici)
+
+    active = await _active_claims(db_session, settlement_id)
+    assert [(log.batch_id, log.match_status) for log in active] == [("hdfc", "MATCHED")]
+    assert not hdfc.superseded
+
+
+async def test_conflict_claim_in_one_batch_also_blocks_other_batches(db_session: AsyncSession):
+    service = IngestionService(db_session)
+    today = datetime.now(UTC)
+    utr = "CMS002"
+    await _only_settlement(service, today, utr)
+    await service.ingest_csv(_statement(today, (utr, "first", "97640.00")), "hdfc")
+    await service.ingest_csv(_statement(today, (utr, "second", "97640.00")), "hdfc")
+    assert {log.match_status for log in await _batch_logs(db_session, "hdfc") if not log.superseded} == {"CONFLICT"}
+
+    await service.ingest_csv(_statement(today, (utr, "third", "97640.00")), "icici")
+    (icici,) = await _batch_logs(db_session, "icici")
+    assert icici.rzp_settlement_id is None
+
+
+async def test_settlement_stays_available_to_other_batches_until_claimed_or_after_release(db_session: AsyncSession):
+    service = IngestionService(db_session)
+    today = datetime.now(UTC)
+    first_utr, second_utr = "CMS003", "CMS004"
+    await _only_settlement(service, today, first_utr)
+    other, _ = await service.settlement_repo.upsert_settlement(
+        {
+            "settlement_id": "setl_second_account",
+            "settlement_created_at": today,
+            "amount": Decimal("5000"),
+            "gross_amount": Decimal("5000"),
+            "fees": Decimal("0"),
+            "tax": Decimal("0"),
+            "utr": second_utr,
+            "status": "processed",
+        }
+    )
+    await service.ingest_csv(_statement(today, (first_utr, "HDFC payout", "97640.00")), "hdfc")
+
+    # A different payout is still free for the second account.
+    await service.ingest_csv(_statement(today, (second_utr, "ICICI payout", "5000.00")), "icici")
+    (icici,) = await _batch_logs(db_session, "icici")
+    assert icici.match_status == "MATCHED" and icici.rzp_settlement_id == other.id
+
+    # Once the first claim is superseded (no longer active) the payout can be claimed elsewhere.
+    for log in await _batch_logs(db_session, "hdfc"):
+        log.superseded = True
+    await db_session.flush()
+    await service.ingest_csv(_statement(today, (first_utr, "ICICI late", "97640.00")), "icici")
+    late = next(log for log in await _batch_logs(db_session, "icici") if log.bank_tx_id != icici.bank_tx_id)
+    assert late.match_status == "MATCHED"
 
 
 async def test_parallel_postgres_uploads_share_the_same_claim_snapshot(db_session: AsyncSession):

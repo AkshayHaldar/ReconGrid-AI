@@ -235,6 +235,20 @@ class ReconciliationRepository:
         )
         return (await self.session.execute(stmt)).scalars().all()
 
+    async def get_settlement_ids_claimed_in_other_batches(self, batch_id: str) -> set[str]:
+        """Settlements that another bank batch has already claimed (active MATCHED or CONFLICT logs)."""
+        stmt = (
+            select(ReconciliationLog.rzp_settlement_id)
+            .where(
+                ReconciliationLog.batch_id != batch_id,
+                ReconciliationLog.superseded == False,
+                ReconciliationLog.rzp_settlement_id.is_not(None),
+                ReconciliationLog.match_status.in_(("MATCHED", "CONFLICT")),
+            )
+            .distinct()
+        )
+        return {settlement_id for settlement_id in (await self.session.execute(stmt)).scalars() if settlement_id}
+
     async def get_active_status_map(self, batch_id: str) -> dict[str, str]:
         """Lightweight query returning bank_tx_id -> match_status without loading full ORM entity graphs."""
         stmt = select(ReconciliationLog.bank_tx_id, ReconciliationLog.match_status).where(
