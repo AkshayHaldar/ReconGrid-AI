@@ -9,6 +9,8 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
+from app.core.rate_limit import rate_limiter
 from app.main import app
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
@@ -335,3 +337,118 @@ async def test_qa_and_demo_endpoints(db_session: AsyncSession):
 
         sample_sbi = await client.get("/api/v1/demo/sample-statement?bank=SBI")
         assert sample_sbi.status_code == 200
+
+
+# --- Rate limiting on the abuse-prone endpoints --------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 5000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def rate_clock(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(rate_limiter.memory, "_clock", clock)
+    return clock
+
+
+def _assert_rate_limited(resp, limit: int) -> None:
+    assert resp.status_code == 429
+    assert int(resp.headers["Retry-After"]) >= 1
+    body = resp.json()
+    assert body["success"] is False
+    assert body["data"] is None
+    assert body["error"]["code"] == "RATE_LIMITED"
+    assert body["error"]["details"]["limit"] == limit
+    assert body["error"]["details"]["retry_after_seconds"] == int(resp.headers["Retry-After"])
+
+
+async def test_qa_ask_is_rate_limited_and_recovers_after_the_window(monkeypatch, rate_clock):
+    monkeypatch.setattr(settings, "RATE_LIMIT_QA_ASK", 2)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        payload = {"query": "What is the status of settlement setl_none?"}
+        assert (await client.post("/api/v1/qa/ask", json=payload)).status_code == 200
+        assert (await client.post("/api/v1/qa/ask", json=payload)).status_code == 200
+        blocked = await client.post("/api/v1/qa/ask", json=payload)
+        _assert_rate_limited(blocked, 2)
+        # Other endpoints are not affected by the Q&A budget.
+        assert (await client.get("/api/v1/qa/history")).status_code == 200
+
+        rate_clock.now += settings.RATE_LIMIT_WINDOW_SECONDS
+        assert (await client.post("/api/v1/qa/ask", json=payload)).status_code == 200
+
+
+async def test_bank_upload_is_rate_limited(monkeypatch, rate_clock):
+    monkeypatch.setattr(settings, "RATE_LIMIT_BANK_UPLOAD", 2)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        statuses = []
+        for _ in range(2):
+            resp = await client.post("/api/v1/bank/upload", files={"file": ("notes.txt", b"x", "text/plain")})
+            statuses.append(resp.status_code)
+        blocked = await client.post("/api/v1/bank/upload", files={"file": ("notes.txt", b"x", "text/plain")})
+
+    assert statuses == [415, 415]  # reached the handler, then refused for the file type
+    _assert_rate_limited(blocked, 2)
+
+
+async def test_webhook_flood_is_stopped_before_signature_check_and_rejected_rows(monkeypatch, rate_clock):
+    monkeypatch.setattr(settings, "RATE_LIMIT_WEBHOOK_RAZORPAY", 3)
+    headers = {"X-Razorpay-Signature": "forged", "Content-Type": "application/json"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        codes = [
+            (await client.post("/api/v1/webhooks/razorpay", content=b"{}", headers=headers)).status_code
+            for _ in range(3)
+        ]
+        blocked = await client.post("/api/v1/webhooks/razorpay", content=b"{}", headers=headers)
+
+    assert codes == [400, 400, 400]
+    _assert_rate_limited(blocked, 3)
+
+
+async def test_limits_are_per_client_ip_and_proxy_header_is_opt_in(monkeypatch, rate_clock):
+    monkeypatch.setattr(settings, "RATE_LIMIT_QA_ASK", 1)
+    payload = {"query": "What is the status of settlement setl_none?"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (
+            await client.post("/api/v1/qa/ask", json=payload, headers={"X-Forwarded-For": "203.0.113.1"})
+        ).status_code == 200
+        # Header ignored by default: same socket address, so the second caller shares the first one's budget.
+        assert (
+            await client.post("/api/v1/qa/ask", json=payload, headers={"X-Forwarded-For": "203.0.113.2"})
+        ).status_code == 429
+
+        rate_limiter.reset()
+        monkeypatch.setattr(settings, "RATE_LIMIT_TRUST_PROXY_HEADERS", True)
+        assert (
+            await client.post("/api/v1/qa/ask", json=payload, headers={"X-Forwarded-For": "203.0.113.1"})
+        ).status_code == 200
+        assert (
+            await client.post("/api/v1/qa/ask", json=payload, headers={"X-Forwarded-For": "203.0.113.2"})
+        ).status_code == 200
+        assert (
+            await client.post("/api/v1/qa/ask", json=payload, headers={"X-Forwarded-For": "203.0.113.1"})
+        ).status_code == 429
+
+
+async def test_rate_limit_can_be_disabled(monkeypatch):
+    monkeypatch.setattr(settings, "RATE_LIMIT_QA_ASK", 1)
+    monkeypatch.setattr(settings, "RATE_LIMIT_ENABLED", False)
+    payload = {"query": "What is the status of settlement setl_none?"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        codes = [(await client.post("/api/v1/qa/ask", json=payload)).status_code for _ in range(3)]
+
+    assert codes == [200, 200, 200]
+
+
+async def test_zero_limit_disables_only_that_endpoint(monkeypatch):
+    monkeypatch.setattr(settings, "RATE_LIMIT_QA_ASK", 0)
+    payload = {"query": "What is the status of settlement setl_none?"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        codes = [(await client.post("/api/v1/qa/ask", json=payload)).status_code for _ in range(3)]
+
+    assert codes == [200, 200, 200]

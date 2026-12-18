@@ -27,6 +27,9 @@ pdfplumber>=0.11.0
 # Excel export
 openpyxl>=3.1.2
 
+# Shared rate-limit store (optional at runtime: falls back to in-process memory)
+redis>=5.0.0
+
 # Text Matching
 thefuzz>=0.22.1
 python-Levenshtein>=0.25.0

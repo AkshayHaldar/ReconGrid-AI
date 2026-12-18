@@ -13,6 +13,7 @@ from fastapi import Header, HTTPException, Request, status
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.core.rate_limit import rate_limiter
 from app.core.secret_format import ENCRYPTED_PREFIX, NONCE_BYTES, sealed_blob
 
 
@@ -147,3 +148,45 @@ async def metrics_access_guard(
         detail="Unauthorized metrics access. Valid Bearer token or internal network required.",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+def client_ip_for_rate_limit(request: Request) -> str:
+    """Client address used as the rate-limit key; X-Forwarded-For is honoured only when explicitly trusted."""
+    if settings.RATE_LIMIT_TRUST_PROXY_HEADERS:
+        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return request.client.host if request.client else "unknown"
+
+
+def rate_limit_guard(scope: str, limit_setting: str):
+    """Builds a FastAPI dependency allowing `settings.<limit_setting>` requests per window per client IP.
+
+    Over the limit it raises 429 with a Retry-After header and the standard RATE_LIMITED error envelope.
+    """
+
+    async def guard(request: Request) -> None:
+        limit: int = getattr(settings, limit_setting)
+        if not settings.RATE_LIMIT_ENABLED or limit <= 0:
+            return
+        client_ip = client_ip_for_rate_limit(request)
+        decision = await rate_limiter.hit(f"{scope}:{client_ip}", limit, settings.RATE_LIMIT_WINDOW_SECONDS)
+        if decision.allowed:
+            return
+        logger.warning("rate_limit_exceeded", scope=scope, client_ip=client_ip, retry_after=decision.retry_after)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "RATE_LIMITED",
+                "message": f"Too many requests. Try again in {decision.retry_after} seconds.",
+                "details": {"retry_after_seconds": decision.retry_after, "limit": limit},
+            },
+            headers={"Retry-After": str(decision.retry_after)},
+        )
+
+    return guard
+
+
+qa_ask_rate_limit = rate_limit_guard("qa_ask", "RATE_LIMIT_QA_ASK")
+bank_upload_rate_limit = rate_limit_guard("bank_upload", "RATE_LIMIT_BANK_UPLOAD")
+razorpay_webhook_rate_limit = rate_limit_guard("webhook_razorpay", "RATE_LIMIT_WEBHOOK_RAZORPAY")
