@@ -406,6 +406,8 @@ Application API routes are under `/api/v1`; `/health` and `/metrics` are root-le
 | `GET` | `/health` | Root-level service health check |
 | `GET` | `/metrics` | Root-level Prometheus metrics; open by default unless `METRICS_BEARER_TOKEN` is set, then accessible with the bearer token or from an internal IP |
 
+**Rate limiting.** `POST /qa/ask`, `POST /bank/upload` and `POST /webhooks/razorpay` allow a limited number of requests per client IP in a sliding window (defaults: 30, 20 and 300 per 60 seconds; `RATE_LIMIT_QA_ASK`, `RATE_LIMIT_BANK_UPLOAD`, `RATE_LIMIT_WEBHOOK_RAZORPAY`, `RATE_LIMIT_WINDOW_SECONDS`; `0` turns a limit off, `RATE_LIMIT_ENABLED=false` turns all off). Over the limit the API answers `429` with a `Retry-After` header and `{"success": false, "error": {"code": "RATE_LIMITED", ...}}`. Counts live in Redis (`REDIS_URL`) when `ENV=production` (or `RATE_LIMIT_BACKEND=redis`) and in process memory otherwise; if Redis is unreachable the API keeps limiting from memory. Behind a reverse proxy set `RATE_LIMIT_TRUST_PROXY_HEADERS=true` so the client IP is read from `X-Forwarded-For`, and only when the proxy overwrites that header.
+
 ---
 
 ## Open Source & Contributing

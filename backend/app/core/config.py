@@ -78,6 +78,17 @@ class Settings(BaseSettings):
     IS_TEST_MODE: bool = False
     ENABLE_DEMO: bool = False
 
+    # Per-client-IP sliding-window rate limits (requests per window; 0 disables that endpoint's limit).
+    # "auto" uses Redis (REDIS_URL) in production and the in-process store elsewhere; Redis errors fall back to it.
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_BACKEND: Literal["auto", "memory", "redis"] = "auto"
+    RATE_LIMIT_WINDOW_SECONDS: int = Field(default=60, ge=1)
+    RATE_LIMIT_QA_ASK: int = Field(default=30, ge=0)
+    RATE_LIMIT_BANK_UPLOAD: int = Field(default=20, ge=0)
+    RATE_LIMIT_WEBHOOK_RAZORPAY: int = Field(default=300, ge=0)
+    # Read the client IP from X-Forwarded-For. Enable only behind a proxy that overwrites that header.
+    RATE_LIMIT_TRUST_PROXY_HEADERS: bool = False
+
     # Observability & Metrics Configuration
     METRICS_BEARER_TOKEN: str = ""
     METRICS_INTERNAL_IPS: list[str] = [
