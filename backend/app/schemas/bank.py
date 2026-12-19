@@ -33,6 +33,7 @@ class BankTransactionResponse(BankTransactionBase):
 
     id: str
     batch_id: str
+    bank_account_id: str | None = None
     row_hash: str
     created_at: datetime
 

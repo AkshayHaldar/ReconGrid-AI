@@ -2,11 +2,13 @@
 
 import json
 from collections.abc import AsyncGenerator
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from sqlite3 import Connection as SQLite3Connection
 
 from sqlalchemy import Engine, event
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.sqlite.aiosqlite import AsyncAdapt_aiosqlite_connection
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -94,6 +96,27 @@ async def init_db() -> None:
 
     In production environments, schema evolution is managed via Alembic migrations.
     """
-    if settings.ENV != "production" and db_url.startswith("sqlite"):
+    if settings.ENV != "production":
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            bank_accounts = Base.metadata.tables.get("bank_accounts")
+            if bank_accounts is not None:
+                now = datetime.now(UTC)
+                account_insert = sqlite_insert(bank_accounts) if db_url.startswith("sqlite") else postgres_insert(bank_accounts)
+                await conn.execute(
+                    account_insert.values(
+                        id="00000000-0000-0000-0000-000000000001",
+                        name="Primary account",
+                        batch_id="default",
+                        bank_name="Unspecified",
+                        account_number_last4="0000",
+                        is_default=True,
+                        is_active=True,
+                        created_at=now,
+                        updated_at=now,
+                    ).on_conflict_do_nothing(index_elements=[bank_accounts.c.id])
+                )
+            claim_locks = Base.metadata.tables.get("settlement_claim_locks")
+            if claim_locks is not None:
+                lock_insert = sqlite_insert(claim_locks) if db_url.startswith("sqlite") else postgres_insert(claim_locks)
+                await conn.execute(lock_insert.values(lock_key="global", touched_at=datetime.now(UTC)).on_conflict_do_nothing(index_elements=[claim_locks.c.lock_key]))

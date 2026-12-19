@@ -1,10 +1,13 @@
 """Bank statement CSV and PDF ingestion service with password decryption and OCR support."""
 
 from fastapi import HTTPException, UploadFile, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.models.bank_account import BankAccount, LEGACY_DEFAULT_ACCOUNT_ID
+from app.models.reconciliation_log import ReconciliationBatch
 from app.repositories.bank_repo import BankRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
@@ -34,10 +37,14 @@ class IngestionService:
         batch_id: str = "default",
         password: str | None = None,
         column_mappings: str | dict | None = None,
+        bank_account_id: str | None = None,
     ) -> BankUploadResponse:
         """Parses bank statement (CSV or PDF), records transactions, and runs reconciliation."""
         filename = file.filename or "statement.csv"
         ext = filename.lower().split(".")[-1] if "." in filename else ""
+        effective_account_id = bank_account_id or (
+            LEGACY_DEFAULT_ACCOUNT_ID if batch_id == "default" else None
+        )
 
         # Validate file type with generous browser & OS MIME type fallback
         content_type = (file.content_type or "").lower().strip()
@@ -59,11 +66,26 @@ class IngestionService:
             "text/x-pdf",
         }
 
+        batch_exists = await self.session.scalar(
+            select(ReconciliationBatch.batch_id).where(ReconciliationBatch.batch_id == batch_id)
+        )
+        if batch_exists is None and effective_account_id != LEGACY_DEFAULT_ACCOUNT_ID:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reconciliation batch was not found.")
+
         if not (valid_csv or valid_pdf):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Invalid file type for '{filename}'. Only CSV and PDF bank statements are supported.",
             )
+
+        if effective_account_id:
+            account = await self.session.scalar(
+                select(BankAccount).where(BankAccount.id == effective_account_id, BankAccount.is_active.is_(True))
+            )
+            if account is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bank account was not found or is inactive.")
+            if account.id != LEGACY_DEFAULT_ACCOUNT_ID and account.batch_id != batch_id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bank account is not assigned to this batch.")
 
         # Read contents with streaming size safeguard
         max_bytes = settings.MAX_CSV_UPLOAD_MB * 1024 * 1024
@@ -146,6 +168,7 @@ class IngestionService:
         # A signed-off period takes no new rows, so an upload cannot overwrite approved decisions.
         await ensure_batch_unlocked(self.recon_repo, batch_id)
         await self.recon_repo.lock_batch_before_upload(batch_id)
+        await self.recon_repo.lock_claim_mutation(batch_id)
         inserted_count = 0
         duplicate_count = 0
         uploaded_txs = {}
@@ -158,6 +181,8 @@ class IngestionService:
                 continue
             valid_rows_count += 1
             row["batch_id"] = batch_id
+            if effective_account_id:
+                row["bank_account_id"] = effective_account_id
             tx, created = await self.bank_repo.upsert_transaction(row)
             # A globally duplicated row belongs only to the batch that first imported it.
             if tx.batch_id == batch_id:
@@ -181,7 +206,7 @@ class IngestionService:
             uploaded_txs.setdefault(tx.id, tx)
 
         # Fetch available settlements to run deterministic reconciliation
-        settlements = await self.settlement_repo.get_all()
+        settlements = await self.settlement_repo.get_available_for_batch(batch_id)
 
         # Run reconciliation pipeline
         reconciled_logs = await self.engine.reconcile_batch(

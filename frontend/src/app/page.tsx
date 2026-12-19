@@ -18,6 +18,7 @@ import {
   ReconciliationRecordItem,
   ReconciliationStatus,
   WaterfallSegmentId,
+  BankAccount,
 } from "@/lib/types";
 import {
   API_BASE,
@@ -30,6 +31,8 @@ import {
   denyRecord,
   revertRecord,
   resolveConflict,
+  fetchBankAccounts,
+  createBankAccount,
 } from "@/lib/api";
 
 const BANK_BATCH_MAP: Record<string, string> = {
@@ -41,6 +44,7 @@ const BANK_BATCH_MAP: Record<string, string> = {
 };
 
 import { useLedgerRecords } from "@/lib/useLedgerRecords";
+import { accountQuery, isConsolidatedScope } from "@/lib/account-scope";
 
 interface ToastAction {
   id: string;
@@ -52,12 +56,25 @@ interface ToastAction {
 
 export default function DashboardPage() {
   const [status, setStatus] = useState<ReconciliationStatus | null>(null);
+  const [accounts, setAccounts] = useState<BankAccount[]>([]);
   const [activeTab, setActiveTabState] = useState("ALL");
   const [selectedDiagnostic, setSelectedDiagnosticState] = useState("ALL");
   const [waterfallStage, setWaterfallStageState] = useState<WaterfallSegmentId | null>(null);
   const [searchQuery, setSearchQueryState] = useState("");
   const [selectedBank, setSelectedBankState] = useState("ALL");
-  const activeBatchId = BANK_BATCH_MAP[selectedBank] ?? "default";
+  const activeBatchId = selectedBank === "ALL" ? "all" : (BANK_BATCH_MAP[selectedBank] ?? "default");
+  useEffect(() => { void fetchBankAccounts().then(setAccounts).catch(() => setAccounts([])); }, []);
+  const handleCreateAccount = async (input: { name: string; bank_name: string; account_number_last4: string; ifsc?: string }) => {
+    try {
+      const account = await createBankAccount(input);
+      setAccounts((current) => [...current, account]);
+      setSelectedBankState(account.id);
+      setActionError(null);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Unable to create the bank account. Check the details and retry.");
+      throw error;
+    }
+  };
   const ledgerView = useRef(0);
   const [batchApproveLoading, setBatchApproveLoading] = useState(false);
   const [toast, setToast] = useState<ToastAction | null>(null);
@@ -121,10 +138,10 @@ export default function DashboardPage() {
   const conflictRequest = useRef(0);
   const exportTriggerRef = useRef<HTMLElement | null>(null);
   const query = useMemo<RecordQuery>(() => ({
-    batchId: activeBatchId, status: activeTab, search: searchQuery,
+    batchId: activeBatchId, accountId: selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? undefined : selectedBank, status: activeTab, search: searchQuery,
     diagnostic: selectedDiagnostic, sort, direction,
     fromDate, toDate, waterfallStage: waterfallStage ?? undefined,
-  }), [activeBatchId, activeTab, searchQuery, selectedDiagnostic, sort, direction, fromDate, toDate, waterfallStage]);
+  }), [activeBatchId, selectedBank, activeTab, searchQuery, selectedDiagnostic, sort, direction, fromDate, toDate, waterfallStage]);
   const ledger = useLedgerRecords(query, anchorId);
   const { records, loading, pager } = ledger;
   const setRecords = pager.setRecords;
@@ -133,11 +150,13 @@ export default function DashboardPage() {
   const loadStatus = useCallback(async () => {
     const request = ++statusRequest.current;
     const view = ledgerView.current;
-    const next = await fetchStatus(activeBatchId);
+    const accountId = selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? undefined : selectedBank;
+    const next = await fetchStatus(activeBatchId, accountId);
     if (request === statusRequest.current && view === ledgerView.current) setStatus(next);
-  }, [activeBatchId]);
+  }, [activeBatchId, selectedBank]);
   // Month-end close: a signed-off batch is read-only (the API answers 423 to writes).
   const isLocked = Boolean(status?.is_locked);
+  const writesDisabled = isLocked || isConsolidatedScope(selectedBank);
   const isBatchLockedError = (err: unknown) => (err as { code?: string } | null)?.code === "BATCH_LOCKED";
   const loadData = useCallback(async () => {
     setActionError(null);
@@ -152,7 +171,7 @@ export default function DashboardPage() {
   useEffect(() => { void loadStatus().catch(() => setActionError("Unable to load dashboard status.")); }, [loadStatus]);
 
   const openConflict = async (record: ReconciliationRecordItem) => {
-    if (isLocked) return;
+    if (writesDisabled) return;
     const request = ++conflictRequest.current;
     setConflictLoading(true);
     setActionError(null);
@@ -228,7 +247,7 @@ export default function DashboardPage() {
 
   // Handle single-click Approve with Optimistic UI & Undo Toast
   const handleApprove = async (recordId: string) => {
-    if (isLocked) return;
+    if (writesDisabled) return;
     const view = ledgerView.current;
     const targetRecord = records.find((r) => r.id === recordId);
     if (!targetRecord) return;
@@ -277,7 +296,7 @@ export default function DashboardPage() {
 
   // Handle single-click Deny with Optimistic UI & Undo Toast
   const handleDeny = async (recordId: string) => {
-    if (isLocked) return;
+    if (writesDisabled) return;
     const view = ledgerView.current;
     const targetRecord = records.find((r) => r.id === recordId);
     if (!targetRecord) return;
@@ -353,12 +372,13 @@ export default function DashboardPage() {
 
   // Handle Batch Approve High-Confidence (≥90%)
   const handleBatchApprove = async () => {
-    if (isLocked) return;
+    if (writesDisabled) return;
     if (activeTab !== "ALL" && activeTab !== "SUGGESTED") return;
     setActionError(null);
     setBatchApproveLoading(true);
     try {
-      const result = await batchApprove(activeBatchId, 0.9);
+      const accountId = selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? undefined : selectedBank;
+      const result = await batchApprove(activeBatchId, 0.9, accountId);
       const refreshed = await loadData();
       setToast({
         id: `toast-batch-${Date.now()}`,
@@ -391,7 +411,7 @@ export default function DashboardPage() {
     note?: string
   ) => {
     // Throw, so the drawer shows the reason and stays open instead of closing as if it had resolved.
-    if (isLocked) throw new Error("This period was signed off. The ledger is read-only.");
+    if (writesDisabled) throw new Error("The consolidated view is read-only; select a concrete account to modify records.");
     try {
       await resolveConflict(recordId, chosenSettlementId, note);
       await loadData();
@@ -418,7 +438,8 @@ export default function DashboardPage() {
   };
 
   const handleExportCsv = () => {
-    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export`, "_blank");
+    const query = selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? "" : accountQuery(selectedBank);
+    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export${query}`, "_blank");
   };
 
   // The Excel button only opens the confirmation dialog; the download starts when it is confirmed.
@@ -429,14 +450,16 @@ export default function DashboardPage() {
   };
 
   const confirmExportXlsx = () => {
-    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export-xlsx`, "_blank");
+    const query = selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? "" : accountQuery(selectedBank);
+    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export-xlsx${query}`, "_blank");
   };
 
   const handleExportTally = () => setIsTallyConfirmOpen(true);
 
   const confirmExportTally = () => {
     setIsTallyConfirmOpen(false);
-    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export-tally-xml`, "_blank");
+    const query = selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? "" : accountQuery(selectedBank);
+    window.open(`${API_BASE}/reconciliation/${encodeURIComponent(activeBatchId)}/export-tally-xml${query}`, "_blank");
   };
   const cancelExportTally = useCallback(() => setIsTallyConfirmOpen(false), []);
 
@@ -455,7 +478,9 @@ export default function DashboardPage() {
         onExportXlsx={handleExportXlsx}
         periodDate={status?.last_reconciled_at}
         onOpenSignOff={() => setIsSignOffOpen(true)}
-        isLocked={isLocked}
+        isLocked={writesDisabled}
+        accounts={accounts}
+        onCreateAccount={handleCreateAccount}
         lockedBy={status?.locked_by}
         lockedAt={status?.locked_at}
         lockNote={status?.lock_note}
@@ -511,7 +536,7 @@ export default function DashboardPage() {
               toDate={toDate}
               onDateRangeChange={handleDateRangeChange}
               periodDate={status?.last_reconciled_at}
-              isLocked={isLocked}
+              isLocked={writesDisabled}
             />
 
              <ReconciliationTable
@@ -531,7 +556,7 @@ export default function DashboardPage() {
                 onDeny={handleDeny}
                 onOpenConflict={openConflict}
                 onOpenException={(r) => setExceptionTarget(r)}
-                isLocked={isLocked}
+                isLocked={writesDisabled}
                 loading={loading}
               />
             </>
@@ -548,7 +573,8 @@ export default function DashboardPage() {
       {/* Bank Statement Upload Modal */}
       <UploadModal
         isOpen={isUploadOpen}
-        batchId={activeBatchId}
+        batchId={activeBatchId === "all" ? "default" : activeBatchId}
+        bankAccountId={selectedBank === "ALL" || BANK_BATCH_MAP[selectedBank] ? undefined : selectedBank}
         onClose={() => setIsUploadOpen(false)}
         onUploadSuccess={loadData}
       />

@@ -78,6 +78,26 @@ class SettlementRepository:
         result = await self.session.execute(stmt)
         return result.scalars().all()
 
+    async def get_available_for_batch(self, batch_id: str) -> Sequence[RazorpaySettlement]:
+        """Return settlements not actively claimed by a different reconciliation batch.
+
+        Settlement IDs are globally unique.  A claim in another batch must therefore be
+        excluded before matching; otherwise consolidation can duplicate a payout.
+        """
+        claimed_elsewhere = (
+            select(ReconciliationLog.rzp_settlement_id)
+            .where(
+                ReconciliationLog.batch_id != batch_id,
+                ReconciliationLog.superseded.is_(False),
+                ReconciliationLog.rzp_settlement_id.is_not(None),
+            )
+            .distinct()
+        )
+        stmt = select(RazorpaySettlement).where(RazorpaySettlement.id.not_in(claimed_elsewhere)).order_by(
+            RazorpaySettlement.settlement_created_at.desc()
+        )
+        return (await self.session.execute(stmt)).scalars().all()
+
     async def get_refunds_for_settlement(self, settlement_id: str) -> Sequence[RazorpayRefund]:
         stmt = select(RazorpayRefund).where(RazorpayRefund.settlement_id == settlement_id)
         result = await self.session.execute(stmt)
