@@ -130,6 +130,18 @@ class ReconciliationRepository:
         if self.session.get_bind().dialect.name == "postgresql":
             await self.session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": "recon:settlement-claims"})
 
+    async def lock_claim_mutation(self, batch_id: str | None = None) -> None:
+        """Acquire the global claim lock, then the batch decision lock in one order.
+
+        Every operation that can create, remove, or reassign a settlement claim must
+        call this method before reading the current claim state. The transaction
+        remains open until the request commits, so the snapshot and append are
+        serialized together.
+        """
+        await self.lock_settlement_claims()
+        if batch_id is not None:
+            await self.lock_human_decisions(batch_id)
+
     async def append_decisions(
         self,
         transitions: Sequence[tuple[ReconciliationLog, dict[str, object]]],
@@ -175,7 +187,6 @@ class ReconciliationRepository:
             await self.session.scalar(
                 select(ReconciliationLog.id)
                 .where(
-                    ReconciliationLog.batch_id == current.batch_id,
                     ReconciliationLog.rzp_settlement_id == settlement_id,
                     ReconciliationLog.superseded.is_(False),
                     ReconciliationLog.match_status.in_(statuses),
@@ -188,15 +199,24 @@ class ReconciliationRepository:
 
     async def batch_approve_suggestions(self, batch_id: str, min_confidence: float, account_id: str | None = None) -> int:
         """Append approvals for suggestions with no competing settlement claim."""
-        await self.lock_human_decisions(batch_id)
+        await self.lock_claim_mutation(batch_id)
         suffix = f" [Batch Approved >= {min_confidence * 100:g}% by CA]"
         competing = (
             select(ReconciliationLog.rzp_settlement_id).join(ReconciliationLog.bank_transaction)
             .where(
-                ReconciliationLog.batch_id == batch_id,
-                self._account_clause(account_id),
+                ReconciliationLog.batch_id != batch_id,
                 ReconciliationLog.superseded.is_(False),
-                ReconciliationLog.match_status.in_(("MATCHED", "SUGGESTED")),
+                ReconciliationLog.match_status.in_(("MATCHED", "SUGGESTED", "CONFLICT")),
+                ReconciliationLog.rzp_settlement_id.is_not(None),
+            )
+            .distinct()
+        )
+        duplicate_in_batch = (
+            select(ReconciliationLog.rzp_settlement_id)
+            .where(
+                ReconciliationLog.batch_id == batch_id,
+                ReconciliationLog.superseded.is_(False),
+                ReconciliationLog.match_status.in_(("MATCHED", "SUGGESTED", "CONFLICT")),
                 ReconciliationLog.rzp_settlement_id.is_not(None),
             )
             .group_by(ReconciliationLog.rzp_settlement_id)
@@ -208,7 +228,13 @@ class ReconciliationRepository:
             ReconciliationLog.match_status == "SUGGESTED",
             ReconciliationLog.confidence_score >= min_confidence,
             ReconciliationLog.superseded.is_(False),
-            or_(ReconciliationLog.rzp_settlement_id.is_(None), ReconciliationLog.rzp_settlement_id.not_in(competing)),
+            or_(
+                ReconciliationLog.rzp_settlement_id.is_(None),
+                and_(
+                    ReconciliationLog.rzp_settlement_id.not_in(competing),
+                    ReconciliationLog.rzp_settlement_id.not_in(duplicate_in_batch),
+                ),
+            ),
         )
         candidates = (await self.session.scalars(stmt)).all()
         decisions = await self.append_decisions(

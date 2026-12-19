@@ -31,6 +31,13 @@ export function getApiBase(): string {
 
 export const API_BASE = getApiBase();
 
+function apiErrorMessage(body: any, fallback: string): string {
+  const detail = body?.error?.message || body?.detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) return detail.map((item) => item?.msg || item?.message || String(item)).join("; ");
+  return fallback;
+}
+
 export async function fetchBankAccounts(): Promise<BankAccount[]> {
   const res = await fetch(`${getApiBase()}/accounts`, { cache: "no-store" });
   if (!res.ok) throw new Error("Failed to fetch bank accounts");
@@ -39,7 +46,10 @@ export async function fetchBankAccounts(): Promise<BankAccount[]> {
 
 export async function createBankAccount(input: Omit<BankAccount, "id" | "is_default" | "is_active">): Promise<BankAccount> {
   const res = await fetch(`${getApiBase()}/accounts`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) });
-  if (!res.ok) throw new Error("Failed to create bank account");
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(apiErrorMessage(body, "Failed to create bank account. Check the account details and retry."));
+  }
   return (await res.json() as ApiResponse<BankAccount>).data;
 }
 

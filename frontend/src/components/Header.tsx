@@ -39,7 +39,7 @@ interface HeaderProps {
   lockedAt?: string | null;
   lockNote?: string | null;
   accounts?: BankAccount[];
-  onCreateAccount?: () => void;
+  onCreateAccount?: (input: { name: string; bank_name: string; account_number_last4: string; ifsc?: string }) => Promise<void>;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -62,6 +62,10 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [health, setHealth] = useState<GatewayHealth | null>(null);
+  const [accountFormOpen, setAccountFormOpen] = useState(false);
+  const [accountForm, setAccountForm] = useState({ name: "", bank_name: "", account_number_last4: "", ifsc: "" });
+  const [accountSaving, setAccountSaving] = useState(false);
+  const [accountError, setAccountError] = useState<string | null>(null);
   const [healthFailed, setHealthFailed] = useState(false);
   const [pulseOpen, setPulseOpen] = useState(false);
   const latestPoll = useRef(0);
@@ -174,8 +178,26 @@ export const Header: React.FC<HeaderProps> = ({
                 <option value="AXIS" className="bg-[#111318] text-neutral-200">Axis Current A/c **7712 (Direct)</option>
                 {accounts.map((account) => <option key={account.id} value={account.id} className="bg-[#111318] text-neutral-200">{account.bank_name} A/c **{account.account_number_last4} ({account.name})</option>)}
               </select>
-              {onCreateAccount && <button type="button" onClick={onCreateAccount} className="ml-2 text-[10px] underline">Add</button>}
+              {onCreateAccount && <button type="button" onClick={() => { setAccountError(null); setAccountFormOpen(true); }} className="ml-2 text-[10px] underline">Add</button>}
             </div>
+
+            {accountFormOpen && onCreateAccount && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-label="Add bank account">
+                <form className="w-full max-w-sm space-y-3 rounded-lg border border-neutral-700 bg-[#111318] p-5" onSubmit={async (event) => {
+                  event.preventDefault();
+                  if (!/^\d{4}$/.test(accountForm.account_number_last4)) { setAccountError("Enter exactly four account-number digits."); return; }
+                  setAccountSaving(true); setAccountError(null);
+                  try { await onCreateAccount({ ...accountForm, ifsc: accountForm.ifsc || undefined }); setAccountFormOpen(false); setAccountForm({ name: "", bank_name: "", account_number_last4: "", ifsc: "" }); }
+                  catch (error) { setAccountError(error instanceof Error ? error.message : "Unable to create the account."); }
+                  finally { setAccountSaving(false); }
+                }}>
+                  <h2 className="text-sm font-semibold">Add bank account</h2>
+                  {([['name','Account name'],['bank_name','Bank name'],['account_number_last4','Last 4 digits'],['ifsc','IFSC (optional)']] as const).map(([key, label]) => <label key={key} className="block text-xs text-neutral-300">{label}<input required={key !== 'ifsc'} value={accountForm[key]} maxLength={key === 'account_number_last4' ? 4 : undefined} onChange={(e) => setAccountForm((current) => ({ ...current, [key]: e.target.value }))} className="mt-1 w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-sm" /></label>)}
+                  {accountError && <p role="alert" className="text-xs text-rose-300">{accountError}</p>}
+                  <div className="flex justify-end gap-2"><button type="button" disabled={accountSaving} onClick={() => setAccountFormOpen(false)} className="rounded border border-neutral-700 px-3 py-1.5 text-xs">Cancel</button><button type="submit" disabled={accountSaving} className="rounded bg-neutral-100 px-3 py-1.5 text-xs font-semibold text-neutral-900 disabled:opacity-50">{accountSaving ? 'Saving…' : 'Save account'}</button></div>
+                </form>
+              </div>
+            )}
 
             {/* Action Buttons: quiet helpers first, the main action (Upload) last */}
             <div className="flex flex-wrap xl:flex-nowrap items-center gap-1.5 w-full sm:w-auto min-w-0 sm:ml-auto xl:ml-0">

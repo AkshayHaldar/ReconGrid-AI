@@ -8,6 +8,7 @@ class BankAccountCreate(BaseModel):
     bank_name: str = Field(min_length=1, max_length=128)
     account_number_last4: str = Field(pattern=r"^\d{4}$")
     ifsc: str | None = Field(default=None, min_length=11, max_length=11)
+    batch_id: str = Field(default="default", min_length=1, max_length=64)
 
 
 class BankAccountResponse(BankAccountCreate):

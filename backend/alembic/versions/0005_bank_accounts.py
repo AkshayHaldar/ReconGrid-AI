@@ -16,6 +16,7 @@ def upgrade() -> None:
         "bank_accounts",
         sa.Column("id", sa.String(length=36), nullable=False),
         sa.Column("name", sa.String(length=128), nullable=False),
+        sa.Column("batch_id", sa.String(length=64), nullable=False, server_default="default"),
         sa.Column("bank_name", sa.String(length=128), nullable=False),
         sa.Column("account_number_last4", sa.String(length=4), nullable=False),
         sa.Column("ifsc", sa.String(length=11), nullable=True),
@@ -32,16 +33,20 @@ def upgrade() -> None:
         sa.Column("lock_key", sa.String(length=32), primary_key=True, nullable=False),
         sa.Column("touched_at", sa.DateTime(timezone=True), nullable=False),
     )
-    op.execute(sa.text("INSERT INTO settlement_claim_locks (lock_key, touched_at) VALUES ('global', CURRENT_TIMESTAMP)"))
-    op.execute(sa.text("INSERT INTO bank_accounts (id, name, bank_name, account_number_last4, is_default, is_active, created_at, updated_at) VALUES ('00000000-0000-0000-0000-000000000001', 'Primary account', 'Unspecified', '0000', true, true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"))
+    # Both SQLite and PostgreSQL support this conflict form. It keeps recovery
+    # runs from failing after a partially completed deployment.
+    op.execute(sa.text("INSERT INTO settlement_claim_locks (lock_key, touched_at) VALUES ('global', CURRENT_TIMESTAMP) ON CONFLICT (lock_key) DO NOTHING"))
+    op.execute(sa.text("INSERT INTO bank_accounts (id, name, batch_id, bank_name, account_number_last4, is_default, is_active, created_at, updated_at) VALUES ('00000000-0000-0000-0000-000000000001', 'Primary account', 'default', 'Unspecified', '0000', true, true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) ON CONFLICT (id) DO NOTHING"))
     op.add_column("bank_transactions", sa.Column("bank_account_id", sa.String(length=36), nullable=True))
     op.create_index("ix_bank_transactions_bank_account_id", "bank_transactions", ["bank_account_id"])
-    op.create_foreign_key("fk_bank_transactions_bank_account_id", "bank_transactions", "bank_accounts", ["bank_account_id"], ["id"], ondelete="SET NULL")
+    with op.batch_alter_table("bank_transactions") as batch_op:
+        batch_op.create_foreign_key("fk_bank_transactions_bank_account_id", "bank_accounts", ["bank_account_id"], ["id"], ondelete="SET NULL")
     op.execute(sa.text("UPDATE bank_transactions SET bank_account_id = '00000000-0000-0000-0000-000000000001' WHERE bank_account_id IS NULL"))
 
 
 def downgrade() -> None:
-    op.drop_constraint("fk_bank_transactions_bank_account_id", "bank_transactions", type_="foreignkey")
+    with op.batch_alter_table("bank_transactions") as batch_op:
+        batch_op.drop_constraint("fk_bank_transactions_bank_account_id", type_="foreignkey")
     op.drop_index("ix_bank_transactions_bank_account_id", table_name="bank_transactions")
     op.drop_column("bank_transactions", "bank_account_id")
     op.drop_table("bank_accounts")

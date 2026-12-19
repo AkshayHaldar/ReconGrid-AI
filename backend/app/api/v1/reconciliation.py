@@ -367,6 +367,7 @@ async def approve_suggested_match(
 ):
     """Single-click human approval for a SUGGESTED match."""
     repo = ReconciliationRepository(db)
+    await repo.lock_claim_mutation()
     log = await _active_decision(repo, record_id)
     if log.match_status != "SUGGESTED":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only suggestions can be approved.")
@@ -397,8 +398,8 @@ async def batch_approve_suggested_matches(
     """Append approvals for high-confidence suggestions without competing settlement claims."""
     if batch_id == "all":
         raise HTTPException(status_code=400, detail="The consolidated scope is read-only and cannot be approved.")
-    await lock_batch(db, batch_id)
     repo = ReconciliationRepository(db)
+    await repo.lock_claim_mutation(batch_id)
     try:
         count = await repo.batch_approve_suggestions(batch_id, request.min_confidence, account_id)
     except StaleDecisionError as error:
@@ -420,6 +421,7 @@ async def deny_suggested_match(
 ):
     """Single-click human dismissal of a SUGGESTED match -> moves to EXCEPTION."""
     repo = ReconciliationRepository(db)
+    await repo.lock_claim_mutation()
     log = await _active_decision(repo, record_id)
     if log.match_status != "SUGGESTED":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only suggestions can be denied.")
@@ -445,6 +447,7 @@ async def revert_human_action(
 ):
     """Reverts a human APPROVED or DENIED action back to SUGGESTED."""
     repo = ReconciliationRepository(db)
+    await repo.lock_claim_mutation()
     log = await _active_decision(repo, record_id)
     if log.human_action not in ("APPROVED", "DENIED"):
         raise HTTPException(
@@ -486,6 +489,7 @@ async def resolve_conflict(
     repo = ReconciliationRepository(db)
     setl_repo = SettlementRepository(db)
 
+    await repo.lock_claim_mutation()
     log = await _active_decision(repo, record_id)
     if log.match_status != "CONFLICT":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only conflicts can be resolved.")

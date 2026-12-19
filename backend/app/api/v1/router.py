@@ -14,6 +14,7 @@ api_router = APIRouter(prefix="/api/v1")
 
 api_router.include_router(bank_router)
 api_router.include_router(accounts_router)
+api_router.include_router(accounts_router, prefix="/bank")
 api_router.include_router(razorpay_router)
 api_router.include_router(reconciliation_router)
 api_router.include_router(qa_router)
