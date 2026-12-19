@@ -10,6 +10,7 @@ from fastapi import UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.locks import lock_settlement_claims
 from app.models.reconciliation_log import ReconciliationLog
 from app.services.ingestion import IngestionService
 from app.services.reconciliation import verify_batch_audit_chain
@@ -152,8 +153,7 @@ async def _active_claims(session: AsyncSession, settlement_id: str) -> list[Reco
     return list((await session.execute(stmt)).scalars())
 
 
-@pytest.mark.parametrize("incremental", [True, False])
-async def test_settlement_matched_in_one_bank_batch_is_not_matched_in_another(db_session: AsyncSession, incremental):
+async def test_settlement_matched_in_one_bank_batch_is_not_matched_in_another(db_session: AsyncSession):
     service = IngestionService(db_session)
     today = datetime.now(UTC)
     utr = "CMS001"
@@ -244,3 +244,51 @@ async def test_parallel_postgres_uploads_share_the_same_claim_snapshot(db_sessio
     assert len(history) == 3
     assert sorted(log.match_status for log in history if not log.superseded) == ["CONFLICT", "CONFLICT"]
     assert (await verify_batch_audit_chain(IngestionService(db_session).recon_repo, batch)).status == "VERIFIED"
+
+
+async def test_suggested_claim_in_one_batch_blocks_a_match_in_another_batch(db_session: AsyncSession):
+    service = IngestionService(db_session)
+    today = datetime.now(UTC)
+    full_utr = "CMS002938491899"
+    settlement_id = await _only_settlement(service, today, full_utr)
+
+    # A truncated reference is only a tier 1.5 suggestion until a person approves it.
+    await service.ingest_csv(_statement(today, ("2938491899", "HDFC truncated ref", "97640.00")), "hdfc")
+    (suggested,) = await _batch_logs(db_session, "hdfc")
+    assert suggested.match_status == "SUGGESTED" and suggested.rzp_settlement_id == settlement_id
+
+    # The exact UTR in another batch must not take the payout that the first batch may still approve.
+    await service.ingest_csv(_statement(today, (full_utr, "ICICI exact payout", "97640.00")), "icici")
+    (other,) = await _batch_logs(db_session, "icici")
+    assert other.rzp_settlement_id is None and other.match_status == "PENDING_SETTLEMENT_DATA"
+    claims = await _active_claims(db_session, settlement_id)
+    assert [(log.batch_id, log.match_status) for log in claims] == [("hdfc", "SUGGESTED")]
+
+
+async def test_postgres_upload_waits_for_the_settlement_claims_lock(db_session: AsyncSession):
+    if db_session.get_bind().dialect.name != "postgresql":
+        pytest.skip("PostgreSQL transaction lock coverage")
+
+    today = datetime.now(UTC)
+    utr = "CMS002938491806"
+    settlement_id = await _only_settlement(IngestionService(db_session), today, utr)
+    await db_session.commit()
+    sessions = async_sessionmaker(db_session.bind, expire_on_commit=False)
+
+    async def upload(batch: str):
+        async with sessions.begin() as session:
+            statement = _statement(today, (utr, f"{batch} payout", "97640.00"))
+            return await IngestionService(session).ingest_csv(statement, batch)
+
+    # Another batch is between its claim check and its commit: an upload into a different batch must queue.
+    async with sessions() as holder:
+        await lock_settlement_claims(holder)
+        waiting = asyncio.create_task(upload("parallel-icici"))
+        done, _ = await asyncio.wait({waiting}, timeout=1)
+        assert not done
+        await holder.commit()
+    await asyncio.wait_for(waiting, timeout=10)
+
+    await upload("parallel-hdfc")
+    claims = await _active_claims(db_session, settlement_id)
+    assert [(log.batch_id, log.match_status) for log in claims] == [("parallel-icici", "MATCHED")]

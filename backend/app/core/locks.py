@@ -61,3 +61,22 @@ async def lock_ledger_freeze(session: AsyncSession, *, exclusive: bool = False) 
         await session.execute(text(f"SELECT {function}(:namespace, 0)"), {"namespace": _FREEZE_NAMESPACE})
     elif dialect == "sqlite":
         await lock_batch(session, "")
+
+
+# Third key of the namespace: one lock for the cross-batch settlement claims.
+_CLAIMS_NAMESPACE = BATCH_LOCK_NAMESPACE + 2
+
+
+async def lock_settlement_claims(session: AsyncSession) -> None:
+    """Serialize the check-then-claim of a payout across all batches; held until commit/rollback.
+
+    A payout may be claimed by one bank batch only, but batch locks let uploads into different batches run
+    side by side, so two of them could both see the payout free. Take this after the batch lock, before
+    reading what other batches claimed. It is the last lock of a writer, so it cannot take part in a cycle.
+    SQLite already allows one writer, so the lock of the whole database is enough there.
+    """
+    dialect = _dialect_name(session)
+    if dialect == "postgresql":
+        await session.execute(text("SELECT pg_advisory_xact_lock(:namespace, 0)"), {"namespace": _CLAIMS_NAMESPACE})
+    elif dialect == "sqlite":
+        await lock_batch(session, "")

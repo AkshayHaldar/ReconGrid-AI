@@ -236,14 +236,18 @@ class ReconciliationRepository:
         return (await self.session.execute(stmt)).scalars().all()
 
     async def get_settlement_ids_claimed_in_other_batches(self, batch_id: str) -> set[str]:
-        """Settlements that another bank batch has already claimed (active MATCHED or CONFLICT logs)."""
+        """Settlements another bank batch has claimed (active MATCHED, SUGGESTED or CONFLICT logs).
+
+        A SUGGESTED claim counts: approving it later turns it into a MATCHED payout, so it must not be
+        matched a second time in the meantime.
+        """
         stmt = (
             select(ReconciliationLog.rzp_settlement_id)
             .where(
                 ReconciliationLog.batch_id != batch_id,
                 ReconciliationLog.superseded == False,
                 ReconciliationLog.rzp_settlement_id.is_not(None),
-                ReconciliationLog.match_status.in_(("MATCHED", "CONFLICT")),
+                ReconciliationLog.match_status.in_(("MATCHED", "SUGGESTED", "CONFLICT")),
             )
             .distinct()
         )

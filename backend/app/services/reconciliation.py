@@ -15,6 +15,7 @@ from decimal import Decimal
 from typing import Any
 
 from app.core.config import settings
+from app.core.locks import lock_settlement_claims
 from app.core.logging import logger
 from app.core.telemetry import (
     recon_batch_duration_seconds,
@@ -127,6 +128,8 @@ class ReconciliationEngine:
         with recon_batch_duration_seconds.time():
             t_start = time.perf_counter()
             # A payout settles into one bank account: skip settlements another batch already claimed.
+            # The claims lock is held until commit, so two uploads into different batches cannot both see it free.
+            await lock_settlement_claims(self.recon_repo.session)
             claimed_elsewhere = await self.recon_repo.get_settlement_ids_claimed_in_other_batches(batch_id)
             if claimed_elsewhere:
                 settlements = [s for s in settlements if s.id not in claimed_elsewhere]
