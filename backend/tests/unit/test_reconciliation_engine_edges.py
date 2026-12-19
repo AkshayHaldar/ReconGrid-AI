@@ -487,3 +487,73 @@ async def test_reconciliation_batched_candidate_cap_boundary(db_session: AsyncSe
     assert len(logs_blocked) == 1
     # Distant targets are truncated out by the 40-candidate cap, cleanly falling through to EXCEPTION
     assert logs_blocked[0].match_status == "EXCEPTION"
+
+
+async def _reconcile_debit(db_session, *, description, utr, amount, batch_id):
+    bank_repo = BankRepository(db_session)
+    setl_repo = SettlementRepository(db_session)
+    engine = ReconciliationEngine(ReconciliationRepository(db_session))
+    dt = datetime(2026, 8, 10, tzinfo=UTC)
+    setl, _ = await setl_repo.upsert_settlement(
+        {
+            "settlement_id": f"setl_{batch_id}",
+            "amount": Decimal("50000.00"),
+            "gross_amount": Decimal("51200.00"),
+            "fees": Decimal("0.00"),
+            "tax": Decimal("0.00"),
+            "utr": "CMS002938491777",
+            "status": "processed",
+            "settlement_created_at": dt,
+        }
+    )
+    tx, _ = await bank_repo.upsert_transaction(
+        {
+            "batch_id": batch_id,
+            "row_hash": f"hash_{batch_id}",
+            "date": datetime(2026, 8, 11, tzinfo=UTC),
+            "amount": amount,
+            "direction": "DEBIT",
+            "utr": utr,
+            "description": description,
+        }
+    )
+    logs = await engine.reconcile_batch([tx], [setl], batch_id=batch_id)
+    assert len(logs) == 1
+    return logs[0]
+
+
+@pytest.mark.asyncio
+async def test_unrelated_debit_is_not_suggested_against_a_payout_by_date_and_amount(db_session: AsyncSession):
+    log = await _reconcile_debit(
+        db_session,
+        description="OFFICE RENT AUGUST",
+        utr=None,
+        amount=Decimal("15000.00"),
+        batch_id="debit_rent",
+    )
+    assert log.match_status not in ("MATCHED", "SUGGESTED")
+    assert log.match_tier != "TIER_0"
+    assert log.diagnostic_type == "UNRESOLVED"
+
+
+@pytest.mark.asyncio
+async def test_debit_sharing_a_utr_without_reversal_evidence_is_an_exception(db_session: AsyncSession):
+    for batch_id, amount in (("debit_utr_other", Decimal("15000.00")), ("debit_utr_same", Decimal("50000.00"))):
+        log = await _reconcile_debit(
+            db_session, description="VENDOR PAYMENT", utr="CMS002938491777", amount=amount, batch_id=batch_id
+        )
+        assert log.match_status == "EXCEPTION"
+        assert log.diagnostic_type == "UNRESOLVED"
+
+
+@pytest.mark.asyncio
+async def test_chargeback_debit_on_the_settlement_utr_still_classifies_as_reversal(db_session: AsyncSession):
+    log = await _reconcile_debit(
+        db_session,
+        description="DR/CMS002938491777/RAZORPAY CHARGEBACK REVERSAL",
+        utr="CMS002938491777",
+        amount=Decimal("50000.00"),
+        batch_id="debit_reversal",
+    )
+    assert log.match_status == "MATCHED"
+    assert log.diagnostic_type == "REVERSAL"
