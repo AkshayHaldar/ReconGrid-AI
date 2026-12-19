@@ -129,7 +129,7 @@ def test_refund_and_reversal_keep_precedence_and_unrelated_gaps_stay_unresolved(
     refund_only = DiagnosticsService.evaluate_delta(
         credit("96940.00"), settlement(), persisted_refund_total=Decimal("700.00"), deductions=deductions
     )
-    debit = BankTransaction(amount=Decimal("1000.00"), direction="DEBIT")
+    debit = BankTransaction(amount=Decimal("97640.00"), direction="DEBIT", description="DR/CHARGEBACK REVERSAL")
     reversal = DiagnosticsService.evaluate_delta(debit, settlement(), deductions=deductions)
     unrelated = DiagnosticsService.evaluate_delta(credit("90000.00"), settlement(), deductions=deductions)
 

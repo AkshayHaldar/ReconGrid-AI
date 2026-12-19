@@ -7,6 +7,7 @@ Evaluates monetary deltas deterministically against:
 4. Debit Reversals / Chargebacks
 """
 
+import re
 from collections.abc import Mapping
 from decimal import ROUND_HALF_UP, Decimal
 from typing import NamedTuple
@@ -21,6 +22,14 @@ from app.utils.money import calculate_standard_fees, format_inr, is_amount_match
 GST_RATE = settings.GST_RATE  # GST standard for payment gateway processing fees
 DEFAULT_MDR_RATE = settings.DEFAULT_MDR_RATE  # Standard payment gateway MDR
 TDS_194O_RATE = settings.TDS_194O_RATE  # Section 194-O E-Commerce TDS rate
+
+
+# Narration words that mark a bank debit as a Razorpay reversal rather than an ordinary outflow.
+REVERSAL_HINT = re.compile(r"REVERS|CHARGED?\s*-?\s*BACK|CLAW\s*-?\s*BACK", re.IGNORECASE)
+
+
+def has_reversal_hint(description: str | None) -> bool:
+    return bool(description and REVERSAL_HINT.search(description))
 
 
 class DiagnosticResult(NamedTuple):
@@ -119,15 +128,28 @@ class DiagnosticsService:
             else Decimal("0.00")
         )
 
-        # Case 1: Settlement Reversal / Chargeback (Debit Row)
-        if bank_tx.direction == "DEBIT":
+        # Case 1: Settlement Reversal / Chargeback (Debit Row). An ordinary outflow (rent, vendor, salary) is not one:
+        # a reversal needs reversal wording in the narration and cannot exceed the payout it reverses (chargebacks
+        # are often partial).
+        if (bank_tx.direction or "").upper() == "DEBIT":
+            matches_settlement = bank_amount <= max(rzp_net, rzp_gross) + tolerance
+            if has_reversal_hint(bank_tx.description) and matches_settlement:
+                return DiagnosticResult(
+                    diagnostic_type="REVERSAL",
+                    match_status="MATCHED",
+                    delta_amount=bank_amount,
+                    diagnostic_note=(
+                        f"Settlement reversal/chargeback debit of {format_inr(bank_amount)} "
+                        f"matched against negative adjustment on settlement {rzp_setl.settlement_id}."
+                    ),
+                )
             return DiagnosticResult(
-                diagnostic_type="REVERSAL",
-                match_status="MATCHED",
-                delta_amount=bank_amount,
+                diagnostic_type="UNRESOLVED",
+                match_status="EXCEPTION",
+                delta_amount=abs(bank_amount - rzp_net),
                 diagnostic_note=(
-                    f"Settlement reversal/chargeback debit of {format_inr(bank_amount)} "
-                    f"matched against negative adjustment on settlement {rzp_setl.settlement_id}."
+                    f"Debit of {format_inr(bank_amount)} has no reversal or chargeback evidence against "
+                    f"settlement {rzp_setl.settlement_id}; left for review."
                 ),
             )
 
