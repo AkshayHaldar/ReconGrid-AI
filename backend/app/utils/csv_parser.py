@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import itertools
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -14,6 +15,16 @@ from app.utils.money import (
     parse_amount_and_direction,
     validate_raw_amount_format,
 )
+
+
+class CsvRowLimitExceededError(Exception):
+    """Raised when a streamed CSV upload exceeds the configured maximum data row count."""
+
+    def __init__(self, max_rows: int, row_count: int | None = None) -> None:
+        self.max_rows = max_rows
+        self.row_count = row_count
+        super().__init__(f"CSV exceeds maximum allowed limit of {max_rows} rows.")
+
 
 # Reserved non-UTR tokens commonly appearing in Indian banking narrations
 NON_UTR_WORDS = {
@@ -391,6 +402,8 @@ def compute_row_hash(
 class BankCsvParser:
     """Stream-capable bank CSV parser with preamble detection and multi-bank dialect mapping."""
 
+    HEADER_PEEK_LINES = 50
+
     @staticmethod
     def detect_headers(fieldnames: list[str]) -> dict[str, str]:
         """Maps bank-specific headers to canonical fields (date, description, ref, amount/cr/dr)."""
@@ -462,7 +475,7 @@ class BankCsvParser:
         best_header_fields: list[str] = []
         best_score = 0
 
-        for idx, line in enumerate(lines[:50]):  # check up to first 50 lines for table header
+        for idx, line in enumerate(lines[: cls.HEADER_PEEK_LINES]):  # check up to first 50 lines for table header
             clean = line.lstrip("﻿").strip()
             if not clean:
                 continue
@@ -474,7 +487,7 @@ class BankCsvParser:
                 mapping = cls.detect_headers(fields)
                 score = len(mapping)
                 has_essential = "date" in mapping and (
-                    "deposit" in mapping or "withdrawal" in mapping or "amount" in mapping or "narration" in mapping
+                    "deposit" in mapping or "withdrawal" in mapping or "amount" in mapping
                 )
 
                 if custom_mappings:
@@ -509,29 +522,77 @@ class BankCsvParser:
         return [], lines
 
     @classmethod
+    def _open_table_reader(
+        cls,
+        text_stream: Iterator[str],
+        custom_mappings: dict[str, Any] | None = None,
+    ) -> tuple[list[str], Iterator[list[str]]] | None:
+        """Peek up to HEADER_PEEK_LINES to detect headers, then return a streamed csv.reader."""
+        head_lines = [
+            line.lstrip("\ufeff") if idx == 0 else line
+            for idx, line in enumerate(itertools.islice(text_stream, cls.HEADER_PEEK_LINES))
+        ]
+        if not head_lines:
+            return None
+
+        _, table_head_lines = cls._find_header_and_data_lines(head_lines, custom_mappings=custom_mappings)
+        if not table_head_lines:
+            return None
+
+        table_head_lines = [table_head_lines[0].lstrip("\ufeff"), *table_head_lines[1:]]
+        reader = csv.reader(itertools.chain(table_head_lines, text_stream))
+        raw_header_row = next(reader, None)
+        if not raw_header_row:
+            return None
+
+        clean_header_row = [h.lstrip("\ufeff").strip() for h in raw_header_row]
+        return clean_header_row, reader
+
+    @staticmethod
+    def _iter_nonempty_rows(
+        reader: Iterator[list[str]],
+        max_rows: int | None = None,
+    ) -> Iterator[tuple[int, list[str]]]:
+        """Yield non-empty CSV data rows while enforcing an optional row ceiling."""
+        data_rows_seen = 0
+        for row_idx, row_values in enumerate(reader, start=1):
+            if not any(v and str(v).strip() for v in row_values if v is not None):
+                continue
+            data_rows_seen += 1
+            if max_rows is not None and data_rows_seen > max_rows:
+                raise CsvRowLimitExceededError(max_rows=max_rows, row_count=data_rows_seen)
+            yield row_idx, row_values
+
+    @classmethod
+    def count_data_rows(
+        cls,
+        text_stream: Iterator[str],
+        custom_mappings: dict[str, Any] | None = None,
+        max_rows: int | None = None,
+    ) -> int:
+        """Stream-count non-empty CSV data rows after the detected header without buffering."""
+        opened = cls._open_table_reader(text_stream, custom_mappings=custom_mappings)
+        if opened is None:
+            return 0
+        _, reader = opened
+        count = 0
+        for count, _ in enumerate(cls._iter_nonempty_rows(reader, max_rows=max_rows), start=1):
+            pass
+        return count
+
+    @classmethod
     def parse_csv_stream(
         cls,
         text_stream: Iterator[str],
         custom_mappings: dict[str, Any] | None = None,
+        max_rows: int | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Parses CSV text stream row by row yielding canonical records with robust error handling."""
-        raw_lines = [l.lstrip("﻿") if idx == 0 else l for idx, l in enumerate(text_stream)]
-        if not raw_lines:
+        opened = cls._open_table_reader(text_stream, custom_mappings=custom_mappings)
+        if opened is None:
             return
 
-        header_fields, table_lines = cls._find_header_and_data_lines(raw_lines, custom_mappings=custom_mappings)
-        if not table_lines:
-            return
-
-        if table_lines:
-            table_lines = [table_lines[0].lstrip("﻿")] + table_lines[1:]
-
-        reader = csv.reader(table_lines)
-        raw_header_row = next(reader, None)
-        if not raw_header_row:
-            return
-
-        clean_header_row = [h.lstrip("﻿").strip() for h in raw_header_row]
+        clean_header_row, reader = opened
         num_cols = len(clean_header_row)
 
         target_indices: dict[str, int] = {}
@@ -618,10 +679,7 @@ class BankCsvParser:
                         target_indices[canon_k] = idx
                         break
 
-        for row_idx, row_values in enumerate(reader, start=1):
-            if not any(v and str(v).strip() for v in row_values if v is not None):
-                continue
-
+        for row_idx, row_values in cls._iter_nonempty_rows(reader, max_rows=max_rows):
             try:
 
                 def get_cell(col_idx: int | None) -> str:
