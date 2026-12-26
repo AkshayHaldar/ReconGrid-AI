@@ -223,3 +223,126 @@ async def test_ingestion_extension_precedence_with_mismatched_mime_types(
     assert pdf_calls == [b"%PDF-1.4 dummy"]
     assert pdf_resp.total_rows_parsed == 1
     assert pdf_resp.inserted_count == 1
+
+
+@pytest.mark.asyncio
+async def test_ingestion_preserves_mime_fallback_when_filename_missing_or_extensionless(
+    db_session: AsyncSession,
+    monkeypatch,
+):
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from app.utils.pdf_parser import BankPdfParser
+
+    service = IngestionService(db_session)
+    pdf_calls: list[tuple[bytes, str]] = []
+
+    def fake_parse_pdf(contents: bytes, password: str | None = None):
+        utr = f"CMS00293849200{len(pdf_calls) + 1}"
+        pdf_calls.append((contents, utr))
+        return [
+            {
+                "row_index": 1,
+                "row_hash": f"pdf-mime-fallback-{len(pdf_calls)}",
+                "date": datetime(2026, 8, 24, tzinfo=UTC),
+                "amount": Decimal("7500.00"),
+                "direction": "CREDIT",
+                "utr": utr,
+                "description": "PDF MIME FALLBACK",
+            }
+        ]
+
+    monkeypatch.setattr(BankPdfParser, "parse_pdf", fake_parse_pdf)
+
+    # 1. Missing filename (None) with application/pdf must route to PDF parser
+    pdf_no_name = UploadFile(
+        filename=None,
+        file=io.BytesIO(b"%PDF-1.4 none"),
+        headers={"content-type": "application/pdf"},
+    )
+    resp_none = await service.ingest_statement(pdf_no_name, batch_id="mime_pdf_none_batch")
+    assert resp_none.filename == "statement.csv"
+    assert resp_none.total_rows_parsed == 1
+    assert resp_none.inserted_count == 1
+
+    # 2. Empty filename ("") with parameterized PDF MIME must route to PDF parser
+    pdf_empty_name = UploadFile(
+        filename="",
+        file=io.BytesIO(b"%PDF-1.4 empty"),
+        headers={"content-type": "application/pdf; charset=binary"},
+    )
+    resp_empty = await service.ingest_statement(pdf_empty_name, batch_id="mime_pdf_empty_batch")
+    assert resp_empty.filename == "statement.csv"
+    assert resp_empty.total_rows_parsed == 1
+    assert resp_empty.inserted_count == 1
+
+    # 3. Extensionless filename with application/pdf must route to PDF parser
+    pdf_no_ext = UploadFile(
+        filename="statement",
+        file=io.BytesIO(b"%PDF-1.4 noext"),
+        headers={"content-type": "application/pdf"},
+    )
+    resp_no_ext = await service.ingest_statement(pdf_no_ext, batch_id="mime_pdf_noext_batch")
+    assert resp_no_ext.filename == "statement"
+    assert resp_no_ext.total_rows_parsed == 1
+    assert resp_no_ext.inserted_count == 1
+    assert [payload for payload, _ in pdf_calls] == [
+        b"%PDF-1.4 none",
+        b"%PDF-1.4 empty",
+        b"%PDF-1.4 noext",
+    ]
+
+    # 4. Missing filename with text/csv still streams in <=64 KiB chunks and keeps display fallback
+    csv_content = (
+        b"Date,Chq/Ref No.,Narration,Deposit Amt.,Withdrawal Amt.\n"
+        b"24/08/2026,CMS002938492010,CMS/002938492010/HDFC/RAZORPAY,3200.00,0.00\n"
+    )
+    csv_no_name = UploadFile(
+        filename=None,
+        file=io.BytesIO(csv_content),
+        headers={"content-type": "text/csv"},
+    )
+    read_sizes: list[int] = []
+    orig_read = csv_no_name.read
+
+    async def tracked_read(size: int = -1) -> bytes:
+        read_sizes.append(size)
+        return await orig_read(size)
+
+    monkeypatch.setattr(csv_no_name, "read", tracked_read)
+    csv_resp = await service.ingest_statement(csv_no_name, batch_id="mime_csv_none_batch")
+    assert csv_resp.filename == "statement.csv"
+    assert csv_resp.total_rows_parsed == 1
+    assert csv_resp.inserted_count == 1
+    assert read_sizes and all(0 < sz <= 64 * 1024 for sz in read_sizes)
+
+    # 5. Missing filename with text/csv still enforces MAX_CSV_ROWS before DB writes
+    monkeypatch.setattr(settings, "MAX_CSV_ROWS", 1)
+    two_row_csv = (
+        b"Date,Chq/Ref No.,Narration,Deposit Amt.,Withdrawal Amt.\n"
+        b"24/08/2026,CMS002938492011,TX 1,100.00,0.00\n"
+        b"24/08/2026,CMS002938492012,TX 2,200.00,0.00\n"
+    )
+    csv_over_limit = UploadFile(
+        filename=None,
+        file=io.BytesIO(two_row_csv),
+        headers={"content-type": "text/csv"},
+    )
+    with pytest.raises(HTTPException) as limit_exc:
+        await service.ingest_statement(csv_over_limit, batch_id="mime_csv_limit_batch")
+    assert limit_exc.value.status_code == 413
+    assert limit_exc.value.detail["code"] == "CSV_ROW_LIMIT_EXCEEDED"
+    assert await BankRepository(db_session).get_all_by_batch("mime_csv_limit_batch") == []
+
+    # 6. Missing/unexpected MIME metadata without an extension is rejected with HTTP 400
+    for bad_name, bad_headers, expected_name in (
+        (None, {}, "statement.csv"),
+        ("", {"content-type": "image/png"}, "statement.csv"),
+        ("statement", {"content-type": "application/json"}, "statement"),
+    ):
+        bad_upload = UploadFile(filename=bad_name, file=io.BytesIO(b"data"), headers=bad_headers)
+        with pytest.raises(HTTPException) as bad_exc:
+            await service.ingest_statement(bad_upload, batch_id="mime_reject_batch")
+        assert bad_exc.value.status_code == 400
+        assert f"'{expected_name}'" in bad_exc.value.detail

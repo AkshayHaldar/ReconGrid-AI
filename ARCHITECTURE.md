@@ -108,10 +108,10 @@ When multiple bank transactions match the same Razorpay settlement, all candidat
 
 **Core Responsibility:** Allow finance teams to ask questions about reconciliation facts in natural language without risk of financial hallucination.
 
-1. **Deterministic Retrieval:** When the user asks *"Why did order #4521 settle with a ₹336 delta?"*, the engine performs an exact database query for order `#4521`.
-2. **Constrained Prompting:** The pre-computed audit facts (fees, GST, TDS, delta amounts) are passed to the LLM (NVIDIA NIM / LLaMA 3.3 70B) with strict instructions to explain the numbers without inventing or recalculating them.
+1. **Deterministic Retrieval & Session Context:** When the user asks *"Why did order #4521 settle with a ₹336 delta?"*, the engine performs an exact database query for order `#4521`. For follow-up turns without an explicit identifier, it resolves context via `context_record_id` or scans prior conversation turns for UTR/Settlement tokens, passing only a bounded sliding window (`history[-6:]`) for conversational continuity.
+2. **Constrained Prompting:** The pre-computed audit facts (fees, GST, TDS, delta amounts, and human CA decision `human_action`) are passed to the LLM (NVIDIA NIM / LLaMA 3.3 70B, or local Ollama/vLLM) with strict instructions to explain the numbers without inventing or recalculating them.
 3. **Anti-Hallucination Regex Guardrail:** Every numeric token in the generated response is extracted and verified against the source record. If a single unverified number is found, the generated text is immediately dropped and replaced with a structured database fact template.
-4. **Permanent Audit Logging:** Every Q&A question, the raw LLM output, and the guardrail verification status are written to `QaInteractionLogs`.
+4. **Permanent Audit Logging (Separated from Memory):** Every Q&A question, raw LLM output, final response, and guardrail verification status is written to `QaInteractionLogs` as an append-only compliance audit trail—not fed back as LLM summary memory.
 
 ### 2.5 Audit Log Model — [`backend/app/models/reconciliation_log.py`](./backend/app/models/reconciliation_log.py)
 

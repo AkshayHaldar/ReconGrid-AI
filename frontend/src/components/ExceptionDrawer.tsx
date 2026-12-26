@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { ReconciliationRecordItem } from "@/lib/types";
 import { formatDate, formatINR } from "@/lib/formatters";
+import { AdjustmentList } from "./AdjustmentList";
 
 interface ExceptionDrawerProps {
   record: ReconciliationRecordItem | null;
@@ -93,6 +94,7 @@ export const ExceptionDrawer: React.FC<ExceptionDrawerProps> = ({
             <p className="text-neutral-200 font-sans text-xs leading-relaxed">
               {record.diagnostic_note}
             </p>
+            <AdjustmentList items={record.rzp_adjustments} />
           </div>
 
           {/* Structured Inspection Cards */}

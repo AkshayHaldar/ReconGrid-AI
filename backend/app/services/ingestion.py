@@ -10,12 +10,12 @@ from fastapi import HTTPException, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.locks import lock_batch
 from app.core.logging import logger
 from app.repositories.bank_repo import BankRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.bank import BankUploadResponse
+from app.services.batch_lock import ensure_batch_unlocked
 from app.services.reconciliation import ReconciliationEngine
 from app.utils.csv_parser import BankCsvParser, CsvRowLimitExceededError
 from app.utils.pdf_parser import (
@@ -122,8 +122,9 @@ class IngestionService:
         column_mappings: str | dict | None = None,
     ) -> BankUploadResponse:
         """Parses bank statement (CSV or PDF), records transactions, and runs reconciliation."""
-        filename = file.filename or "statement.csv"
-        ext = filename.lower().split(".")[-1] if "." in filename else ""
+        raw_filename = file.filename or ""
+        filename = raw_filename or "statement.csv"
+        ext = raw_filename.lower().split(".")[-1] if "." in raw_filename else ""
 
         # Validate file type: explicit file extension takes precedence over mismatched MIME headers
         content_type = (file.content_type or "").split(";", 1)[0].lower().strip()
@@ -311,7 +312,8 @@ class IngestionService:
                 # Hold the batch lock from the first write until commit, so a webhook or sync on the same batch
                 # cannot commit an older reconciliation snapshot over this one. It is taken before the audit
                 # chain lock because every other writer gets that one later, when it flushes new log rows.
-                await lock_batch(self.session, batch_id)
+                # A signed-off period takes no new rows, so an upload cannot overwrite approved decisions.
+                await ensure_batch_unlocked(self.recon_repo, batch_id)
                 await self.recon_repo.lock_batch_before_upload(batch_id)
                 batch_locked = True
             valid_rows_count += 1

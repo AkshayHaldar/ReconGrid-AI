@@ -32,6 +32,20 @@ export function formatINR(val: string | number | null | undefined): string {
 }
 
 /**
+ * Indian rupee format for a server decimal string, e.g. "-1234567.5" becomes "(₹ 12,34,567.50)".
+ * Works on the characters only, so no amount passes through a floating point number.
+ */
+export function formatDecimalINR(value: string): string {
+  const match = /^(-?)(\d+)(?:\.(\d{1,2}))?$/.exec(value);
+  if (!match) return "₹ --";
+  const [, sign, whole, paise = ""] = match;
+  const head = whole.slice(0, -3);
+  const grouped = head ? `${head.replace(/\B(?=(\d{2})+$)/g, ",")},${whole.slice(-3)}` : whole;
+  const result = `₹ ${grouped}.${paise.padEnd(2, "0")}`;
+  return sign && /[1-9]/.test(whole + paise) ? `(${result})` : result;
+}
+
+/**
  * Formats amount with accounting CR / DR indicators
  */
 export function formatDirectionINR(
@@ -106,6 +120,24 @@ export function formatFeeEquation(
 
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const INDIA_TIME_ZONE = "Asia/Kolkata";
+
+/**
+ * The calendar month of a period as 'Aug 2026', read in India's time zone like formatFiscalPeriod.
+ * Uses the given date, or today when it is missing or unreadable.
+ */
+export function formatPeriodLabel(date?: string | Date | null): string {
+  let d = date ? new Date(date) : new Date();
+  if (isNaN(d.getTime())) d = new Date();
+
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: INDIA_TIME_ZONE,
+    year: "numeric",
+    month: "numeric",
+  }).formatToParts(d);
+  const year = Number(parts.find((p) => p.type === "year")?.value);
+  const month = Number(parts.find((p) => p.type === "month")?.value) - 1;
+  return `${MONTH_NAMES[month]} ${year}`;
+}
 
 /**
  * The accounting period shown in the header, in the Indian fiscal year (April to March):

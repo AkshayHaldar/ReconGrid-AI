@@ -136,6 +136,40 @@ cd frontend
 npm run build   # verifies production build compiles without error
 ```
 
+### End-to-end (Playwright)
+
+The suite in `frontend/e2e/` starts a real FastAPI backend and a production Next.js build, then drives the dashboard in Chromium: CSV upload, conflict resolution, approve and Undo, the Audit Assistant citation jump, and the CSV, Excel and Tally exports.
+
+**One-time setup** (needs Node.js 20+; the backend dependencies must already be installed, see [Local Development Setup](#local-development-setup)):
+
+```bash
+cd frontend
+npm install
+npx playwright install chromium      # on a fresh Linux machine: npx playwright install --with-deps chromium
+```
+
+**Run it:**
+
+```bash
+cd frontend
+npm run test:e2e
+```
+
+You do not need to start any server yourself. Playwright starts the backend on port 8100 (after `alembic upgrade head`) and the frontend on port 3100, and stops both when the run ends.
+
+| Variable | Default | Use |
+|----------|---------|-----|
+| `E2E_PYTHON` | `backend/.venv` if present, else `python` | Python that has the backend dependencies |
+| `E2E_DATABASE_URL` | SQLite file in `frontend/e2e/.data/` | Run against PostgreSQL, as CI does |
+| `E2E_API_PORT` / `E2E_WEB_PORT` | `8100` / `3100` | Change if a port is taken |
+
+- The tests **delete data** (the `default` batch and all test-mode settlements). If you set `E2E_DATABASE_URL`, point it at a throwaway database. `DATABASE_URL` and `backend/.env` are ignored.
+- No gateway or LLM keys are passed to the backend, and a test fails if the page requests anything outside `127.0.0.1`.
+- The run rebuilds `frontend/.next` with the test backend address. Run `npm run build` again before using `npm start`.
+- To debug a failure, open the report with `npx playwright show-report`; it holds the trace and a screenshot. In CI, download the `playwright-report` artifact from the failed run.
+
+Tests share one database, so they run one at a time. Each test resets the data and seeds the CSV files in `frontend/e2e/fixtures/`. If you change those files, update the expected totals in the specs.
+
 ---
 
 ## Linting and Type Checking
@@ -145,7 +179,7 @@ npm run build   # verifies production build compiles without error
 ```bash
 cd backend
 ruff check .          # linting
-black --check .       # formatting check
+ruff format --check . # formatting check
 mypy .                # static type checking
 ```
 
@@ -153,7 +187,7 @@ To auto-fix linting and formatting issues:
 
 ```bash
 ruff check . --fix
-black .
+ruff format .
 ```
 
 ### Frontend
@@ -270,6 +304,17 @@ To apply pending migrations:
 ```bash
 alembic upgrade head
 ```
+
+CI fails when the models and the migrations disagree. To run the same check locally against an empty PostgreSQL database:
+
+```bash
+docker compose exec postgres createdb -U recongrid recongrid_alembic   # once, with the compose database running
+export DATABASE_URL=postgresql+asyncpg://recongrid:recongrid@localhost:5432/recongrid_alembic
+alembic upgrade head
+alembic check
+```
+
+`alembic upgrade head` also fails if two branches added a migration with the same parent; renumber yours so there is one head.
 
 To roll back one step:
 

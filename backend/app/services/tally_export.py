@@ -1,9 +1,10 @@
 """Tally Prime XML export: one balanced Journal voucher per matched gateway settlement.
 
-Each voucher debits the bank (what actually landed), the gateway charge and the GST on that
-charge, and credits the Razorpay clearing account with the gross settlement. Amounts are Decimal
-end to end; a voucher whose debits do not equal its credit is left out and reported, never
-written out unbalanced.
+A bank credit debits the bank (what actually landed), the gateway charge and the GST on that
+charge, and credits the Razorpay clearing account with the gross settlement. A bank debit
+(reversal or chargeback) credits the bank and debits the clearing account with the amount that
+left. Amounts are Decimal end to end; a voucher whose debits do not equal its credit is left out
+and reported, never written out unbalanced.
 """
 
 import io
@@ -66,8 +67,11 @@ def build_voucher_lines(
     bank, rzp = log.bank_transaction, log.rzp_settlement
     if log.match_status != "MATCHED" or bank is None or rzp is None:
         return None
-    gross = to_decimal(rzp.gross_amount) or to_decimal(rzp.amount)
     bank_amount = to_decimal(bank.amount)
+    if bank.direction == "DEBIT":
+        # Money left the bank. Fees, GST and TDS belong to the voucher of the original payout.
+        return [(clearing_ledger, bank_amount)], (bank_ledger, bank_amount)
+    gross = to_decimal(rzp.gross_amount) or to_decimal(rzp.amount)
     fee, tax = to_decimal(rzp.fees), to_decimal(rzp.tax)
     has_tds = log.diagnostic_type == "TDS_194O_DEDUCTION" or (
         log.diagnostic_type == "REFUND_ADJUSTED" and "TDS" in (log.diagnostic_note or "").upper()
@@ -152,9 +156,8 @@ def build_tally_xml(
         ET.SubElement(voucher, "DATE").text = log.bank_transaction.date.strftime("%Y%m%d")
         ET.SubElement(voucher, "VOUCHERTYPENAME").text = "Journal"
         ET.SubElement(voucher, "VOUCHERNUMBER").text = setl_id
-        ET.SubElement(voucher, "NARRATION").text = (
-            f"Razorpay settlement {setl_id} UTR {log.bank_transaction.utr or 'N/A'}"
-        )
+        kind = "reversal" if log.bank_transaction.direction == "DEBIT" else "settlement"
+        ET.SubElement(voucher, "NARRATION").text = f"Razorpay {kind} {setl_id} UTR {log.bank_transaction.utr or 'N/A'}"
         for ledger, amount in debits:
             _ledger_entry(voucher, ledger, amount, debit=True)
         _ledger_entry(voucher, credit[0], credit[1], debit=False)

@@ -294,4 +294,3 @@ async def test_editing_a_replaced_row_is_refused(kind):
     assert "newer reconciliation run" in response.text
     async with webhooks.async_session_factory() as db:
         assert (await db.get(ReconciliationLog, "log-lock")).match_status == "SUGGESTED"
-

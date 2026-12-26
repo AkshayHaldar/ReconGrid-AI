@@ -24,6 +24,7 @@ async def ask_settlement_question(
         query=req.query,
         context_record_id=req.context_record_id,
         history=req.history,
+        batch_id=req.batch_id,
     )
     return ApiResponse.ok(result)
 

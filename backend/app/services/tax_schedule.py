@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 
 from app.core.config import settings
+from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationLog
 from app.utils.money import to_decimal
 
@@ -48,6 +49,55 @@ def _quantize(value: Decimal) -> Decimal:
     return value.quantize(PAISE, rounding=ROUND_HALF_UP)
 
 
+@dataclass(frozen=True)
+class SettlementAmounts:
+    """One settlement's figures as both the tax schedule and the fee waterfall count them."""
+
+    gross: Decimal
+    fees: Decimal
+    gst: Decimal
+    refunds: Decimal
+    expected_tds: Decimal
+    actual_tds: Decimal
+    # False when neither TDS nor gross was reported, so a zero TDS says nothing.
+    tds_verifiable: bool
+
+
+def settlement_amounts(
+    setl: RazorpaySettlement, refund_totals: Mapping[str, Decimal] | None = None
+) -> SettlementAmounts:
+    """Reads one settlement.
+
+    Actual TDS is read from the payload (`tds` or `tds_deducted`) when the gateway reports it, otherwise
+    it is the residual of gross - net - fees - GST - refunds. Refunds come from the payload's
+    `refund_total`, else from `refund_totals` (processed refunds stored per settlement).
+    """
+    net = to_decimal(setl.amount)
+    fees = to_decimal(setl.fees)
+    tax = to_decimal(setl.tax)
+    gross = to_decimal(setl.gross_amount)
+    payload = setl.raw_payload or {}
+    reported_refunds = payload.get("refund_total")
+    if reported_refunds is None and refund_totals is not None:
+        reported_refunds = refund_totals.get(setl.settlement_id)
+    refunds = to_decimal(reported_refunds)
+    gross_reported = gross > ZERO
+    if not gross_reported:
+        gross = net + fees + tax
+
+    expected = _quantize(gross * settings.TDS_194O_RATE) if gross > ZERO else ZERO
+    reported = payload.get("tds", payload.get("tds_deducted"))
+    if reported is not None:
+        actual = to_decimal(reported)
+    else:
+        actual = max(gross - net - fees - tax - refunds, ZERO)
+
+    # A real gross (or a gateway-reported TDS) makes zero TDS meaningful, so a missing 194-O
+    # deduction is flagged. With an inferred gross the residual is always 0 and proves nothing.
+    verifiable = reported is not None or gross_reported
+    return SettlementAmounts(gross, fees, tax, refunds, expected, actual, verifiable)
+
+
 def build_tax_schedule(
     batch_id: str,
     logs: Iterable[ReconciliationLog],
@@ -57,12 +107,11 @@ def build_tax_schedule(
 ) -> TaxSchedule:
     """Sum TDS and GST across the distinct settlements referenced by `logs`.
 
-    Actual TDS is read from the settlement payload (`tds` or `tds_deducted`) when the
-    gateway reports it, otherwise it is the residual of gross - net - fees - GST - refunds.
-    A settlement is flagged when actual TDS differs from the statutory rate by more than
-    Rs 1.00, including when nothing was deducted at all (a missed 194-O deduction). That check
-    is skipped when neither TDS nor gross was reported, since TDS cannot be recovered then. With `intra_state` the GST is split into CGST and SGST,
-    otherwise it is reported as IGST.
+    See `settlement_amounts` for where each figure comes from. A settlement is flagged when actual TDS
+    differs from the statutory rate by more than Rs 1.00, including when nothing was deducted at all
+    (a missed 194-O deduction). That check is skipped when neither TDS nor gross was reported, since
+    TDS cannot be recovered then. With `intra_state` the GST is split into CGST and SGST, otherwise it
+    is reported as IGST.
     """
     schedule = TaxSchedule(batch_id=batch_id)
     seen: set[str] = set()
@@ -73,43 +122,23 @@ def build_tax_schedule(
             continue
         seen.add(setl.id)
 
-        net = to_decimal(setl.amount)
-        fees = to_decimal(setl.fees)
-        tax = to_decimal(setl.tax)
-        gross = to_decimal(setl.gross_amount)
-        payload = setl.raw_payload or {}
-        reported_refunds = payload.get("refund_total")
-        if reported_refunds is None and refund_totals is not None:
-            reported_refunds = refund_totals.get(setl.settlement_id)
-        refunds = to_decimal(reported_refunds)
-        gross_reported = gross > ZERO
-        if not gross_reported:
-            gross = net + fees + tax
-
-        expected = _quantize(gross * settings.TDS_194O_RATE) if gross > ZERO else ZERO
-        reported = payload.get("tds", payload.get("tds_deducted"))
-        if reported is not None:
-            actual = to_decimal(reported)
-        else:
-            actual = max(gross - net - fees - tax - refunds, ZERO)
+        amounts = settlement_amounts(setl, refund_totals)
+        expected, actual = amounts.expected_tds, amounts.actual_tds
 
         schedule.settlement_count += 1
-        schedule.gross_volume += gross
+        schedule.gross_volume += amounts.gross
         schedule.expected_tds += expected
         schedule.actual_tds += actual
-        schedule.mdr_fees += fees
-        schedule.gst_on_fees += tax
+        schedule.mdr_fees += amounts.fees
+        schedule.gst_on_fees += amounts.gst
 
-        # A real gross (or a gateway-reported TDS) makes zero TDS meaningful, so a missing 194-O
-        # deduction is flagged. With an inferred gross the residual is always 0 and proves nothing.
-        verifiable = reported is not None or gross_reported
-        if not verifiable:
+        if not amounts.tds_verifiable:
             schedule.tds_unverifiable += 1
-        if verifiable and abs(actual - expected) > TDS_DEVIATION_TOLERANCE:
+        if amounts.tds_verifiable and abs(actual - expected) > TDS_DEVIATION_TOLERANCE:
             schedule.tds_deviations.append(
                 TdsDeviation(
                     settlement_id=setl.settlement_id,
-                    gross_amount=gross,
+                    gross_amount=amounts.gross,
                     expected_tds=expected,
                     actual_tds=actual,
                     difference=actual - expected,

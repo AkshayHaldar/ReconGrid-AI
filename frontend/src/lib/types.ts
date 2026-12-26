@@ -13,12 +13,23 @@ export type DiagnosticType =
   | "TDS_194O_DEDUCTION"
   | "BATCHED_SETTLEMENT"
   | "REFUND_ADJUSTED"
+  | "DISPUTE_HOLDBACK"
+  | "ADJUSTMENT_DEDUCTION"
   | "FX_ADJUSTED"
   | "REVERSAL"
   | "UNRESOLVED"
   | "PENDING_SETTLEMENT"
   | "DATE_AMOUNT_FALLBACK"
   | "FUZZY_MATCH";
+
+export interface SettlementAdjustment {
+  adjustment_id: string;
+  type: string;
+  /** Positive is money withheld from the payout, negative is money returned. */
+  amount: string;
+  status: string;
+  payment_id?: string | null;
+}
 
 export interface ReconciliationRecordItem {
   id: string;
@@ -46,6 +57,7 @@ export interface ReconciliationRecordItem {
   diagnostic_note: string;
   matched_at: string;
   human_action?: string | null;
+  rzp_adjustments?: SettlementAdjustment[];
 
   raw_csv_row?: Record<string, any> | null;
   raw_rzp_payload?: Record<string, any> | null;
@@ -72,6 +84,35 @@ export interface ReconciliationStatus {
   total_unresolved_variance?: string;
   is_in_balance?: boolean;
   last_reconciled_at?: string | null;
+  /** Month-end close sign-off. A locked batch is read-only (the API answers 423 to writes). */
+  is_locked?: boolean;
+  locked_at?: string | null;
+  locked_by?: string | null;
+  lock_note?: string | null;
+}
+
+export interface PreflightCheck {
+  id: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface PreflightResult {
+  can_lock: boolean;
+  checks: PreflightCheck[];
+  unresolved_variance: string;
+}
+
+export interface BatchLockStatus {
+  batch_id: string;
+  is_locked: boolean;
+  locked_at?: string | null;
+  locked_by?: string | null;
+  lock_note?: string | null;
+  closing_totals?: Record<string, string | number> | null;
+  /** Live pre-flight checklist; null once the batch is locked. */
+  preflight?: PreflightResult | null;
 }
 
 export interface QaAskResponse {
@@ -100,19 +141,43 @@ export type WaterfallSegmentId =
   | "MDR_FEE"
   | "GST_TAX"
   | "TDS_194O"
+  | "REFUNDS"
   | "NET_CREDIT";
+
+type WaterfallDeductionKey = "mdr_fees" | "gst_on_fees" | "tds_194o" | "refund_deductions";
+
+/** GET /reconciliation/{batch}/waterfall. Amounts and shares are decimal strings computed by the server. */
+export interface FeeWaterfall {
+  batch_id: string;
+  total_records: number;
+  settlement_count: number;
+  gross_volume: string;
+  mdr_fees: string;
+  gst_on_fees: string;
+  tds_194o: string;
+  refund_deductions: string;
+  expected_net_inflow: string;
+  net_bank_inflow: string;
+  variance: string;
+  is_in_balance: boolean;
+  unresolved_records: number;
+  unlinked_records: number;
+  unlinked_bank_inflow: string;
+  stage_counts: Record<WaterfallDeductionKey | "gross_volume" | "net_bank_inflow", number>;
+  share_of_gross: Record<WaterfallDeductionKey | "net_bank_inflow", string>;
+}
 
 export interface FeeWaterfallStage {
   id: WaterfallSegmentId;
   label: string;
   shortLabel: string;
   rateLabel?: string;
-  amount: number;
   formattedAmount: string;
-  percentageOfGross: number;
+  shareOfGross: string;
+  /** Above zero, so the stage gets a slice of the stacked bar. */
+  isPositive: boolean;
+  /** Ledger rows behind the amount; clicking the stage filters the ledger to exactly these rows. */
   transactionCount: number;
-  diagnosticFilter: DiagnosticType | "ALL" | null;
-  statusTabFilter: MatchStatus | "ALL" | null;
   color: {
     bg: string;
     border: string;
@@ -122,25 +187,6 @@ export interface FeeWaterfallStage {
     badgeBg: string;
   };
   description: string;
-}
-
-export interface FeeWaterfallBreakdown {
-  grossAmount: number;
-  mdrFeeAmount: number;
-  gstTaxAmount: number;
-  tdsAmount: number;
-  netBankAmount: number;
-  totalDeductions: number;
-  varianceAmount: number;
-  isInBalance: boolean;
-
-  totalTransactions: number;
-  mdrFeeCount: number;
-  gstTaxCount: number;
-  tdsCount: number;
-  netBankCount: number;
-
-  stages: FeeWaterfallStage[];
 }
 
 export interface TdsDeviation {
