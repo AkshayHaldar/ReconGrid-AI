@@ -169,3 +169,13 @@ test('unmount cancels the active highlight timer', () => {
   h.unmount();
   assert.equal(h.timers.size, 0);
 });
+
+test('an expanded record takes its own row index and shifts the rows after it', () => {
+  const h = tableHarness();
+  const records = ['a', 'b', 'c'].map(id => ({ id }));
+  h.render({ records });
+  assert.deepEqual(h.rows().map(row => row.rowIndex), [2, 3, 4]);
+  h.rows()[1].onToggle('b');
+  h.render({ records });
+  assert.deepEqual(h.rows().map(row => row.rowIndex), [2, 3, 5]);
+});
