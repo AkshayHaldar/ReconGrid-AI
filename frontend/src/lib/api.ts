@@ -162,6 +162,12 @@ export function taxScheduleExportUrl(batchId: string = "default", intraState: bo
   return `${getApiBase()}/reconciliation/${batchId}/tax-schedule/export?intra_state=${intraState}`;
 }
 
+export function zohoExportUrl(batchId: string = "default"): string {
+  return `${getApiBase()}/reconciliation/${encodeURIComponent(batchId)}/export-zoho`;
+}
+
+export const zohoJournalExportUrl = zohoExportUrl;
+
 export async function fetchRecords(
   batchId: string = "default",
   status: string = "ALL",

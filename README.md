@@ -394,6 +394,7 @@ Application API routes are under `/api/v1`; `/health` and `/metrics` are root-le
 | `GET` | `/reconciliation/{batch_id}/export` | Export audit ledger as CSV |
 | `GET` | `/reconciliation/{batch_id}/export-xlsx` | Export styled reconciliation workbook |
 | `GET` | `/reconciliation/{batch_id}/export-tally-xml` | Export matched settlements as Tally Prime XML vouchers |
+| `GET` | `/reconciliation/{batch_id}/export-zoho` | Export matched settlements as balanced Zoho Books Manual Journal CSV rows (`X-Skipped-Vouchers` header reports skipped entries) |
 | `GET` | `/reconciliation/{batch_id}/tax-schedule` | View TDS and GST tax schedule (`intra_state` query parameter) |
 | `GET` | `/reconciliation/{batch_id}/tax-schedule/export` | Export tax schedule CSV |
 | `GET` | `/reconciliation/{batch_id}/scorecard/export` | Export formal text audit scorecard |
