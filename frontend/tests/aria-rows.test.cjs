@@ -75,6 +75,6 @@ test("the chevron is a button that exposes the expanded state", () => {
 });
 
 test("aria-controls points at the detail row the row renders", () => {
-  assert.match(componentSource, /const detailId = `record-detail-\$\{r\.id\}`;/);
+  assert.match(componentSource, /const detailId = `detail-\$\{r\.id\}`;/);
   assert.match(componentSource, /<tr id=\{detailId\}/);
 });
