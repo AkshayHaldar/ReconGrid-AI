@@ -6,6 +6,16 @@ const vm = require('node:vm');
 const ts = require('typescript');
 const React = require('react');
 
+// The table renders its aria row indices from src/lib/ariaRows; load the real
+// module so the harness renders the same values the app does.
+const ariaRows = (() => {
+  const ariaSource = readFileSync(path.join(__dirname, '../src/lib/ariaRows.ts'), 'utf8');
+  const ariaCode = ts.transpileModule(ariaSource, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
+  const ariaExports = {};
+  vm.runInNewContext(ariaCode, { exports: ariaExports });
+  return ariaExports;
+})();
+
 // Execute the table with the same stateful hook approach as ledger-actions.
 // The virtualizer, DOM mounts and clock are controlled independently.
 function tableHarness() {
@@ -49,6 +59,7 @@ function tableHarness() {
       if (name === 'react') return hooks;
       if (name === 'react/jsx-runtime') return require(name);
       if (name === '@tanstack/react-virtual') return { useVirtualizer: () => virtualizer };
+      if (name === '@/lib/ariaRows') return ariaRows;
       return new Proxy({}, { get: (_, key) => key });
     },
   });
