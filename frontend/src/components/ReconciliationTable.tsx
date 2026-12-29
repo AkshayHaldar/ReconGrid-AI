@@ -141,7 +141,7 @@ const LedgerRow = React.memo(function LedgerRow({
               <button
                 type="button"
                 aria-expanded={isExpanded}
-                aria-controls={detailId}
+                aria-controls={isExpanded ? detailId : undefined}
                 aria-label={isExpanded ? "Collapse record details" : "Expand record details"}
                 onClick={(e) => {
                   // The row itself toggles on click; keep the button from toggling twice.
@@ -528,8 +528,10 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
     });
   }, [records, sortField, sortOrder, serverSort]);
 
-  // An expanded record renders a detail row under it, so it shifts every later row down by one.
-  const expandedIndex = expandedRowId ? sortedRecords.findIndex((r) => r.id === expandedRowId) : -1;
+  const expandedIndex = useMemo(
+    () => (expandedRowId ? sortedRecords.findIndex((r) => r.id === expandedRowId) : -1),
+    [expandedRowId, sortedRecords],
+  );
 
   // Stable references: a new getItemKey/estimateSize each render makes the
   // virtualizer rebuild all row measurements on every scroll tick.
@@ -621,7 +623,7 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
 
       <div ref={scrollRef} role="region" aria-label="Scrollable reconciliation records" tabIndex={0} className="overflow-x-auto max-h-[640px] overflow-y-auto touch-scroll">
         <table
-          aria-rowcount={hasMore ? -1 : sortedRecords.length + 1 + (expandedIndex >= 0 ? 1 : 0)}
+          aria-rowcount={hasMore ? -1 : sortedRecords.length + 1 + Number(expandedIndex >= 0)}
           aria-label="Reconciliation ledger"
           className="w-full text-left border-collapse text-xs min-w-[800px] sm:min-w-full"
         >
