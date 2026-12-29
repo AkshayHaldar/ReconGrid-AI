@@ -118,7 +118,7 @@ const LedgerRow = React.memo(function LedgerRow({
   const deltaNum = parseFloat(r.delta_amount || "0");
   const hasNonZeroDelta = deltaNum > 0;
   const rowRef = useCallback((node: HTMLTableRowElement | null) => onRowMount(r.id, node), [onRowMount, r.id]);
-  const detailId = `record-detail-${r.id}`;
+  const detailId = `detail-${r.id}`;
 
   return (
         <tbody
