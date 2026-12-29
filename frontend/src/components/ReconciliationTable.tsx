@@ -76,6 +76,7 @@ const LOCKED_TITLE = "Period is locked and signed off (read-only)";
 interface LedgerRowProps {
   r: ReconciliationRecordItem;
   index: number;
+  rowIndex: number;
   isHighlighted: boolean;
   highlightNonce?: number;
   onRowMount: (id: string, node: HTMLTableRowElement | null) => void;
@@ -96,6 +97,7 @@ interface LedgerRowProps {
 const LedgerRow = React.memo(function LedgerRow({
   r,
   index,
+  rowIndex,
   isHighlighted,
   highlightNonce,
   onRowMount,
@@ -114,6 +116,7 @@ const LedgerRow = React.memo(function LedgerRow({
   const deltaNum = parseFloat(r.delta_amount || "0");
   const hasNonZeroDelta = deltaNum > 0;
   const rowRef = useCallback((node: HTMLTableRowElement | null) => onRowMount(r.id, node), [onRowMount, r.id]);
+  const detailId = `detail-${r.id}`;
 
   return (
         <tbody
@@ -125,7 +128,7 @@ const LedgerRow = React.memo(function LedgerRow({
             key={highlightNonce}
             ref={rowRef}
             id={`record-${r.id}`}
-            aria-rowindex={index + 2}
+            aria-rowindex={rowIndex}
             onClick={() => onToggle(r.id)}
             className={`border-b border-[#161922] hover:bg-[#141720] cursor-pointer transition-colors duration-100 ${
               index % 2 === 0 ? "table-row-even" : "table-row-odd"
@@ -134,12 +137,25 @@ const LedgerRow = React.memo(function LedgerRow({
             }`}
           >
             {/* Expand/Collapse Chevron */}
-            <td className="py-2.5 px-2 text-center text-neutral-500 hover:text-neutral-300">
-              {isExpanded ? (
-                <ChevronUp className="w-3.5 h-3.5 mx-auto text-neutral-300" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5 mx-auto" />
-              )}
+            <td className="py-2.5 px-2 text-center">
+              <button
+                type="button"
+                aria-expanded={isExpanded}
+                aria-controls={detailId}
+                aria-label={isExpanded ? "Collapse record details" : "Expand record details"}
+                onClick={(e) => {
+                  // The row itself toggles on click; keep the button from toggling twice.
+                  e.stopPropagation();
+                  onToggle(r.id);
+                }}
+                className="mx-auto flex items-center justify-center rounded p-1 text-neutral-500 hover:text-neutral-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 transition cursor-pointer"
+              >
+                {isExpanded ? (
+                  <ChevronUp className="w-3.5 h-3.5 text-neutral-300" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </button>
             </td>
 
             {/* Date */}
@@ -335,7 +351,7 @@ const LedgerRow = React.memo(function LedgerRow({
 
           {/* Expandable Inline Detail View */}
           {isExpanded && (
-            <tr aria-rowindex={index + 2} className="bg-[#0c0e12] border-y border-[#1e222d]">
+            <tr id={detailId} aria-rowindex={rowIndex + 1} className="bg-[#0c0e12] border-y border-[#1e222d]">
               <td colSpan={9} className="p-4">
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-sans">
                   {/* Col 1: Mathematical Breakdown */}
@@ -512,6 +528,9 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
     });
   }, [records, sortField, sortOrder, serverSort]);
 
+  // An expanded record renders a detail row under it, so it shifts every later row down by one.
+  const expandedIndex = expandedRowId ? sortedRecords.findIndex((r) => r.id === expandedRowId) : -1;
+
   // Stable references: a new getItemKey/estimateSize each render makes the
   // virtualizer rebuild all row measurements on every scroll tick.
   const getItemKey = useCallback((i: number) => sortedRecords[i].id, [sortedRecords]);
@@ -602,7 +621,7 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
 
       <div ref={scrollRef} role="region" aria-label="Scrollable reconciliation records" tabIndex={0} className="overflow-x-auto max-h-[640px] overflow-y-auto touch-scroll">
         <table
-          aria-rowcount={hasMore ? -1 : sortedRecords.length + 1}
+          aria-rowcount={hasMore ? -1 : sortedRecords.length + 1 + (expandedIndex >= 0 ? 1 : 0)}
           aria-label="Reconciliation ledger"
           className="w-full text-left border-collapse text-xs min-w-[800px] sm:min-w-full"
         >
@@ -668,11 +687,13 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
           )}
           {virtualItems.map((vi) => {
               const r = sortedRecords[vi.index];
+              const rowIndex = vi.index + 2 + (expandedIndex >= 0 && vi.index > expandedIndex ? 1 : 0);
               return (
                 <LedgerRow
                   key={r.id}
                   r={r}
                   index={vi.index}
+                  rowIndex={rowIndex}
                   isHighlighted={activeHighlight?.id === r.id}
                   highlightNonce={activeHighlight?.id === r.id ? activeHighlight.nonce : undefined}
                   onRowMount={onRowMount}
