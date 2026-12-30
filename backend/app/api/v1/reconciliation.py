@@ -20,7 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import async_session_factory, get_db
 from app.core.locks import lock_batch
+from app.core.security import resolve_secret
 from app.models.reconciliation_log import ReconciliationLog
+from app.repositories.adjustment_repo import AdjustmentRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository, StaleDecisionError
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.common import ApiResponse
@@ -36,6 +38,7 @@ from app.schemas.reconciliation import (
     ReconciliationRecordListResponse,
     ReconciliationStatusResponse,
     ScorecardResponse,
+    SettlementAdjustmentItem,
 )
 from app.services.batch_lock import (
     evaluate_preflight,
@@ -45,6 +48,7 @@ from app.services.batch_lock import (
 from app.services.batch_lock import (
     lock_batch as sign_off_batch,
 )
+from app.services.deductions import effective_rows
 from app.services.diagnostics import DiagnosticsService
 from app.services.export_service import XLSX_MEDIA_TYPE, build_reconciliation_workbook
 from app.services.reconciliation import build_audit_certificate, verify_batch_audit_chain
@@ -189,7 +193,7 @@ async def export_audit_certificate(
 ):
     """Downloads a JSON Audit Compliance Certificate for the batch (HMAC-signed when AUDIT_SIGNING_KEY is set)."""
     result = await verify_batch_audit_chain(ReconciliationRepository(db), batch_id)
-    certificate = build_audit_certificate(batch_id, result, settings.AUDIT_SIGNING_KEY)
+    certificate = build_audit_certificate(batch_id, result, resolve_secret(settings.AUDIT_SIGNING_KEY))
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", batch_id)
     return Response(
         content=json.dumps(certificate, indent=2),
@@ -276,6 +280,21 @@ async def get_reconciliation_records(
             settlement_ids=stage_settlements,
         )
     records = [_map_log_to_item(l) for l in logs]
+    settlement_ids = {r.rzp_settlement_id for r in records if r.rzp_settlement_id}
+    if settlement_ids:
+        adjustments: dict[str, list[SettlementAdjustmentItem]] = {}
+        for row in effective_rows(await AdjustmentRepository(db).list_for_settlements(settlement_ids)):
+            adjustments.setdefault(row.settlement_id or "", []).append(
+                SettlementAdjustmentItem(
+                    adjustment_id=row.adjustment_id,
+                    type=row.type,
+                    amount=to_decimal(row.amount),
+                    status=row.status,
+                    payment_id=row.entity_id,
+                )
+            )
+        for record in records:
+            record.rzp_adjustments = adjustments.get(record.rzp_settlement_id or "", [])
 
     return ApiResponse.ok(
         ReconciliationRecordListResponse(

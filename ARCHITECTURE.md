@@ -93,7 +93,7 @@ What it does:
 | `verify_webhook(raw_body, signature)` | Constant-time signature check on the raw body, before any JSON is parsed. |
 | `parse_webhook_event(raw_body)` | Returns a `WebhookEvent` with a stable `event_id` (the idempotency key); raises `WebhookParseError` on a malformed body. |
 
-Rules shared by all adapters: amounts are `Decimal(18,2)` rupees quantized with `ROUND_HALF_UP` (`normalize_amount`; floats are refused), and the raw gateway payload is kept in `raw_payload` for the audit drawer. The `razorpay_settlements` table and `RazorpaySettlement` model keep their names; migration `0004` adds `gateway_name` (default `razorpay`) so existing rows stay valid. The `/api/v1/razorpay/*` routes and the refund retry behaviour are unchanged. Stripe, Cashfree, PayU and Pine Labs adapters are tracked as separate issues.
+Rules shared by all adapters: amounts are `Decimal(18,2)` rupees quantized with `ROUND_HALF_UP` (`normalize_amount`; floats are refused), and the raw gateway payload is kept in `raw_payload` for the audit drawer. The `razorpay_settlements` table and `RazorpaySettlement` model keep their names; migration `0005` adds `gateway_name` (default `razorpay`) so existing rows stay valid. The `/api/v1/razorpay/*` routes and the refund retry behaviour are unchanged. Stripe, Cashfree, PayU and Pine Labs adapters are tracked as separate issues.
 
 ### 2.3 Multi-Tier Reconciliation Engine — [`backend/app/services/reconciliation.py`](./backend/app/services/reconciliation.py)
 

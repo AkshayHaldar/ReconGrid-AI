@@ -263,7 +263,7 @@ def test_parse_webhook_event_rejects_malformed_bodies(body):
         RazorpayClient(AsyncMock()).parse_webhook_event(body)
 
 
-def test_alembic_0004_adds_and_drops_gateway_name(tmp_path):
+def test_alembic_0005_adds_and_drops_gateway_name(tmp_path):
     backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     db_file = tmp_path / "migrate.db"
     env = {**os.environ, "DATABASE_URL": f"sqlite+aiosqlite:///{db_file}"}
@@ -277,7 +277,7 @@ def test_alembic_0004_adds_and_drops_gateway_name(tmp_path):
         with sqlite3.connect(db_file) as conn:
             return [row[1] for row in conn.execute("PRAGMA table_info(razorpay_settlements)")]
 
-    alembic("upgrade", "0003")
+    alembic("upgrade", "0004_razorpay_adjustments")
     assert "gateway_name" not in columns()
     with sqlite3.connect(db_file) as conn:
         conn.execute(
@@ -291,7 +291,7 @@ def test_alembic_0004_adds_and_drops_gateway_name(tmp_path):
     with sqlite3.connect(db_file) as conn:
         assert conn.execute("SELECT gateway_name FROM razorpay_settlements").fetchall() == [("razorpay",)]
 
-    alembic("downgrade", "0003")
+    alembic("downgrade", "0004_razorpay_adjustments")
     assert "gateway_name" not in columns()
     with sqlite3.connect(db_file) as conn:
         assert conn.execute("SELECT settlement_id FROM razorpay_settlements").fetchall() == [("setl_old",)]

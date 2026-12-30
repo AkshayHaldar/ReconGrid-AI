@@ -14,6 +14,7 @@ from typing import NamedTuple
 from app.core.config import settings
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
+from app.services.deductions import SettlementDeductions
 from app.services.tax_schedule import TaxSchedule, build_tax_schedule
 from app.utils.money import calculate_standard_fees, format_inr, is_amount_matching, to_decimal
 
@@ -38,6 +39,44 @@ class DiagnosticsService:
         return build_tax_schedule(batch_id, logs, intra_state=intra_state, refund_totals=refund_totals)
 
     @classmethod
+    def _explain_deductions(
+        cls,
+        deductions: SettlementDeductions,
+        settlement_id: str,
+        *,
+        gaps: tuple[Decimal, ...],
+        refund_total: Decimal,
+        tolerance: Decimal,
+    ) -> DiagnosticResult | None:
+        zero = Decimal("0.00")
+        dispute, other = deductions.dispute_total, deductions.adjustment_total
+        disputed = f"dispute holdback of {format_inr(dispute)} ({', '.join(deductions.dispute_ids)})"
+        adjusted = f"settlement adjustment of {format_inr(other)} ({', '.join(deductions.adjustment_ids)})"
+        candidates = []
+        if dispute > zero:
+            candidates.append(("DISPUTE_HOLDBACK", dispute, disputed))
+        if other > zero:
+            candidates.append(("ADJUSTMENT_DEDUCTION", other, adjusted))
+        if deductions.dispute_ids and deductions.adjustment_ids and dispute + other > zero:
+            kind = "DISPUTE_HOLDBACK" if dispute > zero else "ADJUSTMENT_DEDUCTION"
+            candidates.append((kind, dispute + other, f"{disputed} and {adjusted}"))
+
+        refunds = (zero, refund_total) if refund_total > zero else (zero,)
+        for kind, amount, reason in candidates:
+            for refund in refunds:
+                if any(is_amount_matching(gap, amount + refund, tolerance) for gap in gaps):
+                    with_refund = f", plus refunds of {format_inr(refund)}" if refund > zero else ""
+                    return DiagnosticResult(
+                        diagnostic_type=kind,
+                        match_status="MATCHED",
+                        delta_amount=amount + refund,
+                        diagnostic_note=(
+                            f"Payout on settlement {settlement_id} is short by Razorpay {reason}{with_refund}."
+                        ),
+                    )
+        return None
+
+    @classmethod
     def evaluate_delta(
         cls,
         bank_tx: BankTransaction,
@@ -45,6 +84,7 @@ class DiagnosticsService:
         tolerance: Decimal = Decimal("1.00"),
         *,
         persisted_refund_total: Decimal = Decimal("0.00"),
+        deductions: SettlementDeductions | None = None,
     ) -> DiagnosticResult:
         """Deterministically diagnoses why bank credit/debit differs from gross/net settlement."""
         bank_amount = to_decimal(bank_tx.amount)
@@ -175,6 +215,22 @@ class DiagnosticsService:
                         f"+ 1% TDS ({format_inr(tds_194o)}) + gateway fee ({format_inr(actual_or_est_fees)})."
                     ),
                 )
+
+        # Case 3b: Dispute holdbacks and other settlement adjustments, alone or on top of refunds
+        if deductions is not None:
+            explained = cls._explain_deductions(
+                deductions,
+                rzp_setl.settlement_id,
+                gaps=(
+                    rzp_net - bank_amount,
+                    rzp_gross - bank_amount - actual_or_est_fees,
+                    rzp_gross - bank_amount - actual_or_est_fees - tds_194o,
+                ),
+                refund_total=refund_total,
+                tolerance=tolerance,
+            )
+            if explained is not None:
+                return explained
 
         # Case 4: FX / Currency Conversion Adjustment
         if fx_component > Decimal("0.00"):
