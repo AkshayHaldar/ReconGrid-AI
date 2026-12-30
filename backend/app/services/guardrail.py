@@ -17,8 +17,9 @@ from app.core.config import settings
 from app.models.reconciliation_log import ReconciliationLog
 from app.utils.money import to_decimal
 
-# Regex to extract numeric tokens from natural language text (integers, floats, currency values)
-NUMERIC_TOKEN_REGEX = re.compile(r"\b(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\b")
+# Regex to extract numeric tokens from natural language text (integers, floats, currency values).
+# Handles Western (1,234,567.89) and Indian lakh/crore (1,00,000.00 / 1,42,85,900.00) comma grouping.
+NUMERIC_TOKEN_REGEX = re.compile(r"\b(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d+)(?:\.\d+)?\b")
 
 
 def extract_numeric_tokens(text: str) -> set[str]:
@@ -87,15 +88,22 @@ def extract_record_numbers(log: ReconciliationLog) -> set[str]:
             for k, v in raw_payload.items():
                 add_num(v)
 
-    # Diagnostic note fields
+    # Diagnostic note and human CA action fields
     diag_note = getattr(log, "diagnostic_note", None)
     if diag_note:
         allowed.update(extract_numeric_tokens(diag_note))
+    human_action = getattr(log, "human_action", None)
+    if human_action:
+        allowed.update(extract_numeric_tokens(human_action))
 
     # Explicit GST rate addition ONLY for relevant diagnostic types
     diag_type = getattr(log, "diagnostic_type", None)
     if diag_type in ("FEE_DEDUCTION", "TDS_194O_DEDUCTION"):
-        gst_pct = settings.GST_RATE * Decimal(100) if isinstance(settings.GST_RATE, Decimal) else Decimal(str(settings.GST_RATE)) * Decimal(100)
+        gst_pct = (
+            settings.GST_RATE * Decimal(100)
+            if isinstance(settings.GST_RATE, Decimal)
+            else Decimal(str(settings.GST_RATE)) * Decimal(100)
+        )
         add_num(gst_pct)
 
     return allowed

@@ -35,3 +35,28 @@ async def test_qa_agent_deterministic_retrieval_and_not_found(db_session: AsyncS
         data_nf = resp_nf.json()
         assert "No record found" in data_nf["data"]["answer"]
         assert data_nf["data"]["source_record_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_qa_agent_respects_custom_batch_id(db_session: AsyncSession):
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        seed_resp = await client.post("/api/v1/demo/seed?count=12&batch_id=hdfc_custom")
+        assert seed_resp.status_code == 200
+
+        resp = await client.post(
+            "/api/v1/qa/ask",
+            json={"query": "give me a batch summary", "batch_id": "hdfc_custom"},
+        )
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert payload["success"] is True
+        assert payload["data"]["retrieved_data"]["summary"]["total_records"] == 16
+        assert "16" in payload["data"]["answer"]
+
+        resp_default = await client.post(
+            "/api/v1/qa/ask",
+            json={"query": "give me a batch summary", "batch_id": "default"},
+        )
+        assert resp_default.status_code == 200
+        assert resp_default.json()["data"]["retrieved_data"]["summary"]["total_records"] == 0

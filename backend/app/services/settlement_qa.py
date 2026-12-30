@@ -13,6 +13,7 @@ import httpx
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.core.security import resolve_secret
 from app.models.reconciliation_log import ReconciliationLog
 from app.repositories.qa_repo import QaRepository
 from app.schemas.qa import QaAskResponse
@@ -37,7 +38,11 @@ def _is_llm_configured() -> bool:
     provider = _normalized_llm_provider()
     if provider in _LOCAL_LLM_PROVIDERS:
         return bool((settings.LLM_BASE_URL or "").strip() or _DEFAULT_LOCAL_LLM_BASE_URLS.get(provider))
-    return bool((settings.LLM_API_KEY or "").strip())
+    try:
+        return bool(resolve_secret(settings.LLM_API_KEY or "").strip())
+    except ValueError as exc:
+        logger.warning("qa_llm_api_key_decrypt_failed", error=str(exc))
+        return False
 
 
 def _resolve_openai_compat_base_url() -> str:
@@ -454,6 +459,14 @@ _DIAGNOSTIC_EXPLANATIONS: dict[str, str] = {
         "Customer refunds issued in the settlement window were netted off the payout. The engine adds the "
         "refund total back and confirms the bank credit equals gross minus fees, GST and refunds."
     ),
+    "DISPUTE_HOLDBACK": (
+        "Razorpay held back a disputed payment from this payout. The delta equals the dispute amount reported "
+        "for the settlement, together with any refunds netted off the same payout."
+    ),
+    "ADJUSTMENT_DEDUCTION": (
+        "Razorpay applied an adjustment to this payout outside fees, tax and refunds. The delta equals the "
+        "adjustment rows reported for the settlement, together with any refunds netted off it."
+    ),
     "BATCHED_SETTLEMENT": (
         "One bank credit covers several Razorpay settlements. The batching solver searches a ±2 day window and "
         "binds them together when their sum equals the credit."
@@ -480,6 +493,8 @@ _DIAGNOSTIC_ALIASES: dict[str, tuple[str, ...]] = {
     "FEE_DEDUCTION": ("fee_deduction", "fee deduction", "short settlement", "settled short", "paid short"),
     "REFUND_ADJUSTED": ("refund_adjusted", "refund adjusted", "refund adjustment", "refund clawback"),
     "BATCHED_SETTLEMENT": ("batched_settlement", "batched settlement", "batched", "combined settlement", "clubbed"),
+    "DISPUTE_HOLDBACK": ("dispute_holdback", "dispute holdback", "disputed payment"),
+    "ADJUSTMENT_DEDUCTION": ("adjustment_deduction", "adjustment deduction", "settlement adjustment"),
     "REVERSAL": ("reversal", "reversed", "clawback", "charged back"),
     "TDS_194O_DEDUCTION": ("tds_194o", "194-o", "194o"),
     "FX_ADJUSTED": ("fx_adjusted", "fx adjusted", "fx adjustment", "foreign exchange", "currency conversion"),
@@ -741,9 +756,11 @@ class SettlementQaAgent:
         query: str,
         context_record_id: str | None = None,
         history: list | None = None,
+        batch_id: str = "default",
     ) -> QaAskResponse:
         """Processes natural language CA query with multi-turn memory, deterministic retrieval, and guardrailed narration."""
         clean_query = query.strip()
+        effective_batch_id = (batch_id or "default").strip() or "default"
         now = datetime.now(UTC)
 
         # 0. Fetch live dashboard metrics for context
@@ -754,7 +771,7 @@ class SettlementQaAgent:
                 from app.repositories.reconciliation_repo import ReconciliationRepository
 
                 recon_repo = ReconciliationRepository(session)
-                summary_metrics = await recon_repo.get_summary_metrics("default")
+                summary_metrics = await recon_repo.get_summary_metrics(effective_batch_id)
             except Exception as ex:
                 logger.warning("qa_fetch_summary_failed", error=str(ex))
 
@@ -930,6 +947,7 @@ class SettlementQaAgent:
             "diagnostic_type": source_log.diagnostic_type,
             "delta_amount": str(source_log.delta_amount),
             "diagnostic_note": source_log.diagnostic_note,
+            "human_action": source_log.human_action,
             "bank_amount": str(source_log.bank_transaction.amount) if source_log.bank_transaction else None,
             "bank_utr": source_log.bank_transaction.utr if source_log.bank_transaction else None,
             "settlement_id": source_log.rzp_settlement.settlement_id if source_log.rzp_settlement else None,
@@ -994,12 +1012,19 @@ class SettlementQaAgent:
     ) -> str:
         """Send chat completion request to OpenAI-compatible (cloud or Ollama/vLLM) or Anthropic endpoint."""
         provider = _normalized_llm_provider()
+        try:
+            llm_api_key = resolve_secret(settings.LLM_API_KEY or "")
+        except ValueError as exc:
+            if provider not in _LOCAL_LLM_PROVIDERS:
+                raise
+            logger.warning("qa_local_llm_api_key_decrypt_failed", provider=provider, error=str(exc))
+            llm_api_key = ""
         async with httpx.AsyncClient(timeout=15.0) as client:
             if provider in _OPENAI_COMPAT_PROVIDERS or (provider != "anthropic" and settings.LLM_BASE_URL):
                 url = f"{_resolve_openai_compat_base_url()}/chat/completions"
                 headers = {"Content-Type": "application/json"}
-                if settings.LLM_API_KEY:
-                    headers["Authorization"] = f"Bearer {settings.LLM_API_KEY}"
+                if llm_api_key:
+                    headers["Authorization"] = f"Bearer {llm_api_key}"
                 resp = await client.post(
                     url,
                     headers=headers,
@@ -1018,7 +1043,7 @@ class SettlementQaAgent:
             resp = await client.post(
                 "https://api.anthropic.com/v1/messages",
                 headers={
-                    "x-api-key": settings.LLM_API_KEY,
+                    "x-api-key": llm_api_key,
                     "anthropic-version": "2023-06-01",
                     "content-type": "application/json",
                 },
@@ -1053,6 +1078,7 @@ class SettlementQaAgent:
             f"- Diagnostic Type: {log.diagnostic_type}\n"
             f"- Delta: {log.delta_amount}\n"
             f"- Note: {log.diagnostic_note}\n"
+            f"- Human CA Action: {log.human_action or 'None'}\n"
             f"- Bank Amount: {log.bank_transaction.amount if log.bank_transaction else 'N/A'}\n"
             f"- Settlement ID: {log.rzp_settlement.settlement_id if log.rzp_settlement else 'N/A'}\n"
         )

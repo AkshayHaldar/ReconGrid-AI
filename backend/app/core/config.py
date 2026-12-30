@@ -50,7 +50,7 @@ class Settings(BaseSettings):
         "http://localhost:8000",
         "http://127.0.0.1:8000",
     ]
-    MAX_CSV_UPLOAD_MB: int = 10
+    MAX_CSV_UPLOAD_MB: int = 15
     MAX_CSV_ROWS: int = 50000
     RECONCILIATION_TOLERANCE_INR: Decimal = Decimal("1.00")
     FUZZY_MATCH_CONFIDENCE_THRESHOLD: float = 0.90
@@ -128,10 +128,17 @@ class Settings(BaseSettings):
         return self
 
     def _validate_encryption_key(self) -> None:
-        """Fail at startup, not on the first Razorpay call, if encrypted secrets have no usable key."""
-        if not any(
-            sealed_blob(secret) is not None for secret in (self.RAZORPAY_KEY_SECRET, self.RAZORPAY_WEBHOOK_SECRET)
-        ):
+        """Fail at startup, not on first secret use, if encrypted secrets have no usable key."""
+        secret_fields = (
+            self.RAZORPAY_KEY_SECRET,
+            self.RAZORPAY_WEBHOOK_SECRET,
+            self.LLM_API_KEY,
+            self.GEMINI_API_KEY,
+            self.OCR_API_KEY,
+            self.AUDIT_SIGNING_KEY,
+            self.METRICS_BEARER_TOKEN,
+        )
+        if not any(sealed_blob(secret) is not None for secret in secret_fields):
             return
         try:
             key = base64.urlsafe_b64decode(self.ENCRYPTION_MASTER_KEY.encode("ascii"))

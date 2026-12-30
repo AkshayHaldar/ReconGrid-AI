@@ -3,10 +3,16 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import pytest
+
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationLog
-from app.services.guardrail import extract_numeric_tokens, validate_qa_narration
+from app.services.guardrail import (
+    NUMERIC_TOKEN_REGEX,
+    extract_numeric_tokens,
+    validate_qa_narration,
+)
 
 
 def test_extract_numeric_tokens():
@@ -90,14 +96,15 @@ def test_guardrail_rejects_hallucinated_numbers():
 
 def test_guardrail_rejects_fabricated_gst_claim():
     from types import SimpleNamespace
+
     fake_log = SimpleNamespace(
-        delta_amount=Decimal('900.00'),
+        delta_amount=Decimal("900.00"),
         confidence_score=0.60,
         bank_transaction=None,
         rzp_settlement=None,
-        diagnostic_note='Fee deduction matched within tolerance.',
+        diagnostic_note="Fee deduction matched within tolerance.",
     )
-    narration = 'This is explained by an 18% GST-only adjustment, unrelated to the actual fee.'
+    narration = "This is explained by an 18% GST-only adjustment, unrelated to the actual fee."
     is_valid, invented = validate_qa_narration(narration, fake_log)
     assert is_valid is False, f"Guardrail still lets fabricated GST claims through: {invented}"
 
@@ -169,3 +176,35 @@ def test_guardrail_word_based_number_limitation_documentation():
     assert len(invented) == 0
 
 
+@pytest.mark.parametrize(
+    ("text", "expected", "unexpected"),
+    [
+        ("Net payout is ₹ 1,00,000.00", {"100000", "100000.00"}, {"0", "1", "0.00", "1.00"}),
+        (
+            "Total ₹ 1,42,85,900.00",
+            {"14285900", "14285900.00"},
+            {"1", "42", "85900", "85900.00"},
+        ),
+        ("Settled ₹ 12,34,567.89", {"1234567.89", "1234567"}, {"12", "34", "567.89"}),
+        ("Settled ₹ 1,234,567.89", {"1234567.89", "1234567"}, {"1", "234", "567.89"}),
+        ("Fee 10,000.00 charged", {"10000", "10000.00"}, {"10", "0"}),
+        ("Paid 1,00,000 in full", {"100000", "100000.00"}, {"0", "1"}),
+    ],
+)
+def test_extract_numeric_tokens_keeps_grouped_amounts_intact(text, expected, unexpected):
+    tokens = extract_numeric_tokens(text)
+    assert expected <= tokens
+    assert not (unexpected & tokens)
+
+
+def test_extract_numeric_tokens_mixed_prose():
+    text = "Gross ₹ 1,00,000.00 less fee ₹ 1,180.00 gave ₹ 98,820.00 on 24 Aug (UTR 4521), 99.50 pct."
+    tokens = extract_numeric_tokens(text)
+    assert {"100000.00", "1180.00", "98820.00", "4521", "99.50", "24"} <= tokens
+    assert not ({"0", "1", "00", "820"} & tokens)
+
+
+def test_numeric_token_regex_returns_whole_grouped_tokens():
+    assert NUMERIC_TOKEN_REGEX.findall("Net payout is ₹ 1,00,000.00") == ["1,00,000.00"]
+    assert NUMERIC_TOKEN_REGEX.findall("Total ₹ 1,42,85,900.00") == ["1,42,85,900.00"]
+    assert NUMERIC_TOKEN_REGEX.findall("1,234,567.89 and 99.50") == ["1,234,567.89", "99.50"]

@@ -157,9 +157,7 @@ def build_tally_xml(
         ET.SubElement(voucher, "VOUCHERTYPENAME").text = "Journal"
         ET.SubElement(voucher, "VOUCHERNUMBER").text = setl_id
         kind = "reversal" if log.bank_transaction.direction == "DEBIT" else "settlement"
-        ET.SubElement(voucher, "NARRATION").text = (
-            f"Razorpay {kind} {setl_id} UTR {log.bank_transaction.utr or 'N/A'}"
-        )
+        ET.SubElement(voucher, "NARRATION").text = f"Razorpay {kind} {setl_id} UTR {log.bank_transaction.utr or 'N/A'}"
         for ledger, amount in debits:
             _ledger_entry(voucher, ledger, amount, debit=True)
         _ledger_entry(voucher, credit[0], credit[1], debit=False)

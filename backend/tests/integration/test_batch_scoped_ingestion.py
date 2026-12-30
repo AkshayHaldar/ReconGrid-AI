@@ -177,10 +177,7 @@ async def test_missing_row_is_reported_and_the_rest_is_still_imported():
 
 
 async def test_overdrawn_balances_are_signed():
-    statement = BALANCE_HEADER + (
-        "24/08/2026,A,500.00,,400.00 Dr\n"
-        "25/08/2026,B,,1000.00,600.00 Cr\n"
-    )
+    statement = BALANCE_HEADER + ("24/08/2026,A,500.00,,400.00 Dr\n25/08/2026,B,,1000.00,600.00 Cr\n")
 
     check = (await _upload(statement, "overdraft"))["balance_check"]
 

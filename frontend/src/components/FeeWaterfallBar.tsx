@@ -1,128 +1,84 @@
 "use client";
 
-import React, { useState, useMemo } from "react";
+import React, { useState } from "react";
 import {
   CheckCircle2,
   AlertTriangle,
-  Scale,
   Receipt,
   Layers,
-  ArrowRight,
   Filter,
-  Info,
   X,
 } from "lucide-react";
-import {
-  DiagnosticType,
-  MatchStatus,
-  ReconciliationRecordItem,
-  ReconciliationStatus,
-  WaterfallSegmentId,
-  FeeWaterfallStage,
-} from "@/lib/types";
-import { computeFeeWaterfall } from "@/lib/waterfall";
-import { formatINR } from "@/lib/formatters";
+import { FeeWaterfall, FeeWaterfallStage, WaterfallSegmentId } from "@/lib/types";
+import { buildWaterfallStages, stageAfterClick } from "@/lib/waterfall";
+import { formatDecimalINR } from "@/lib/formatters";
 
 interface FeeWaterfallBarProps {
-  records?: ReconciliationRecordItem[];
-  status?: ReconciliationStatus | null;
-  activeDiagnostic?: DiagnosticType | "ALL" | string;
-  activeTab?: string;
-  onSelectDiagnostic?: (diagnostic: DiagnosticType | "ALL") => void;
-  onFilterTab?: (tab: string) => void;
+  /** Full-batch figures from the server; null while loading or after a failed load. */
+  waterfall: FeeWaterfall | null;
+  failed?: boolean;
+  onRetry?: () => void;
+  /** The stage whose rows the ledger is filtered to, or null for no stage filter. */
+  activeStage?: WaterfallSegmentId | null;
+  onSelectStage?: (stage: WaterfallSegmentId | null) => void;
+}
+
+const rows = (count: number) => (count === 1 ? "1 row" : `${count} rows`);
+
+/** Why the badge is not green: the money differs, or rows are still open. */
+function describeImbalance(w: FeeWaterfall): string {
+  if (/[1-9]/.test(w.variance)) {
+    const side = w.variance.startsWith("-") ? "over" : "short of";
+    return `Variance: ${formatDecimalINR(w.variance.replace("-", ""))} ${side} expected`;
+  }
+  if (w.unresolved_records > 0) return `No variance, ${rows(w.unresolved_records)} unresolved`;
+  return `No variance, ${rows(w.unlinked_records)} without a settlement`;
 }
 
 export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
-  records = [],
-  status,
-  activeDiagnostic = "ALL",
-  activeTab = "ALL",
-  onSelectDiagnostic,
-  onFilterTab,
+  waterfall,
+  failed = false,
+  onRetry,
+  activeStage = null,
+  onSelectStage,
 }) => {
   const [hoveredStageId, setHoveredStageId] = useState<WaterfallSegmentId | null>(null);
 
-  // Compute aggregated deductions ensuring mathematical conservation: Gross - (Fees + GST + TDS) = Net
-  const breakdown = useMemo(() => {
-    return computeFeeWaterfall(records, status);
-  }, [records, status]);
-
-  if (!breakdown || breakdown.grossAmount === 0) {
+  if (!waterfall) {
+    return (
+      <div
+        className="fin-card rounded-lg p-3.5 border border-[#1e222d] text-[11px] font-mono text-neutral-400 flex items-center gap-3"
+        aria-label="Fee and Tax Waterfall Breakdown"
+        role={failed ? "alert" : "status"}
+      >
+        <Receipt className="w-3.5 h-3.5 shrink-0" />
+        <span>{failed ? "Fee & tax waterfall could not be loaded." : "Loading fee & tax waterfall..."}</span>
+        {failed && (
+          <button onClick={onRetry} className="underline text-amber-300 cursor-pointer">
+            Retry
+          </button>
+        )}
+      </div>
+    );
+  }
+  if (waterfall.total_records === 0) {
     return null;
   }
 
-  // Handle segment click to filter the ledger table below
+  const stages = buildWaterfallStages(waterfall);
+
+  // Filters the ledger below to the rows behind the stage's count and amount; a second click clears it.
   const handleStageClick = (stage: FeeWaterfallStage) => {
-    if (stage.id === "GROSS") {
-      onSelectDiagnostic?.("ALL");
-      onFilterTab?.("ALL");
-    } else if (stage.id === "NET_CREDIT") {
-      onSelectDiagnostic?.("ALL");
-      onFilterTab?.("MATCHED");
-    } else if (stage.diagnosticFilter) {
-      // Toggle off if already selected
-      if (activeDiagnostic === stage.diagnosticFilter) {
-        onSelectDiagnostic?.("ALL");
-      } else {
-        onSelectDiagnostic?.(stage.diagnosticFilter);
-      }
-    }
+    onSelectStage?.(stageAfterClick(activeStage, stage.id));
   };
 
-  const isStageActive = (stage: FeeWaterfallStage): boolean => {
-    if (stage.id === "GROSS") {
-      return activeDiagnostic === "ALL" && activeTab === "ALL";
-    }
-    if (stage.id === "NET_CREDIT") {
-      return activeTab === "MATCHED" && activeDiagnostic === "ALL";
-    }
-    if (stage.id === "MDR_FEE" || stage.id === "GST_TAX") {
-      return activeDiagnostic === "FEE_DEDUCTION";
-    }
-    if (stage.id === "TDS_194O") {
-      return activeDiagnostic === "TDS_194O_DEDUCTION";
-    }
-    return false;
-  };
+  const isStageActive = (stage: FeeWaterfallStage): boolean => activeStage === stage.id;
 
-  // Stacked bar segments: Net Bank Inflow + MDR Fees + GST on Fees + TDS = Gross (100%)
-  const stackedSlices: {
-    stage: FeeWaterfallStage;
-    widthPct: number;
-    barColor: string;
-  }[] = [
-    {
-      stage: breakdown.stages.find((s) => s.id === "NET_CREDIT")!,
-      widthPct: breakdown.grossAmount > 0
-        ? Math.max(1.5, (breakdown.netBankAmount / breakdown.grossAmount) * 100)
-        : 0,
-      barColor: "bg-emerald-500 hover:bg-emerald-400",
-    },
-    {
-      stage: breakdown.stages.find((s) => s.id === "MDR_FEE")!,
-      widthPct: breakdown.grossAmount > 0 && breakdown.mdrFeeAmount > 0
-        ? Math.max(1.5, (breakdown.mdrFeeAmount / breakdown.grossAmount) * 100)
-        : 0,
-      barColor: "bg-indigo-500 hover:bg-indigo-400",
-    },
-    {
-      stage: breakdown.stages.find((s) => s.id === "GST_TAX")!,
-      widthPct: breakdown.grossAmount > 0 && breakdown.gstTaxAmount > 0
-        ? Math.max(1.5, (breakdown.gstTaxAmount / breakdown.grossAmount) * 100)
-        : 0,
-      barColor: "bg-amber-500 hover:bg-amber-400",
-    },
-    {
-      stage: breakdown.stages.find((s) => s.id === "TDS_194O")!,
-      widthPct: breakdown.grossAmount > 0 && breakdown.tdsAmount > 0
-        ? Math.max(1.5, (breakdown.tdsAmount / breakdown.grossAmount) * 100)
-        : 0,
-      barColor: "bg-violet-500 hover:bg-violet-400",
-    },
-  ].filter((s) => Boolean(s.stage && s.stage.amount > 0));
+  // Stacked bar: Net Bank Inflow first, then each deduction, sized by its share of gross.
+  const stackedSlices = [stages[stages.length - 1], ...stages.slice(1, -1)].filter((s) => s.isPositive);
 
   const hoveredStage = hoveredStageId
-    ? breakdown.stages.find((s) => s.id === hoveredStageId)
+    ? stages.find((s) => s.id === hoveredStageId)
     : null;
 
   return (
@@ -146,34 +102,37 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-neutral-400 font-sans mt-0.5">
-              Statutory verification of Gateway MDR (2%), GST (18%), and Section 194-O TDS (1%) settlement leakages
+              Whole batch: {waterfall.total_records} ledger rows, {waterfall.settlement_count} settlements. Table
+              filters and dates do not change these figures.
             </p>
           </div>
         </div>
 
         {/* Trial Balance In-Balance Badge */}
         <div className="flex items-center gap-2 shrink-0 self-start sm:self-center">
-          {breakdown.isInBalance ? (
+          {waterfall.is_in_balance ? (
             <div
               className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-950/60 border border-emerald-800/70 text-emerald-300 text-[11px] font-mono font-medium shadow-xs"
-              title="Mathematical Conservation verified: Gross - Deductions = Net Bank Credit (₹0.00 Variance)"
+              title="Gross - Deductions equals Net Bank Inflow and every row is settled"
             >
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <span>Trial Balance: In Balance (₹0.00 Variance)</span>
+              <span>Waterfall: In Balance (₹0.00 Variance)</span>
             </div>
           ) : (
             <div
               className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-950/60 border border-amber-800/70 text-amber-300 text-[11px] font-mono font-medium shadow-xs"
-              title={`Variance: ${formatINR(breakdown.varianceAmount)}`}
+              title={`Expected ${formatDecimalINR(waterfall.expected_net_inflow)}, bank ${formatDecimalINR(
+                waterfall.net_bank_inflow
+              )}`}
             >
               <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>Variance: {formatINR(breakdown.varianceAmount)}</span>
+              <span>{describeImbalance(waterfall)}</span>
             </div>
           )}
 
-          {activeDiagnostic !== "ALL" && (
+          {activeStage && (
             <button
-              onClick={() => onSelectDiagnostic?.("ALL")}
+              onClick={() => onSelectStage?.(null)}
               className="flex items-center gap-1 px-2 py-1 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-[10px] font-mono border border-neutral-700 transition cursor-pointer"
               title="Reset waterfall filter"
             >
@@ -184,12 +143,11 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
         </div>
       </div>
 
-      {/* 5-Stage Mathematical Decomposition Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-2 pt-0.5">
-        {breakdown.stages.map((stage, idx) => {
+      {/* Mathematical Decomposition Cards */}
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2 pt-0.5">
+        {stages.map((stage) => {
           const active = isStageActive(stage);
-          const isDeduction =
-            stage.id === "MDR_FEE" || stage.id === "GST_TAX" || stage.id === "TDS_194O";
+          const isDeduction = stage.id !== "GROSS" && stage.id !== "NET_CREDIT";
           const isResult = stage.id === "NET_CREDIT";
 
           return (
@@ -200,6 +158,7 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
               onMouseLeave={() => setHoveredStageId(null)}
               role="button"
               tabIndex={0}
+              aria-pressed={active}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
@@ -240,7 +199,7 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
 
               {/* Metadata: Percent of Gross & Count */}
               <div className="mt-1.5 flex items-center justify-between text-[10px] text-neutral-400 font-mono pt-1 border-t border-white/5">
-                <span>{stage.percentageOfGross.toFixed(1)}% gross</span>
+                <span>{stage.shareOfGross}% gross</span>
                 <span className="truncate">{stage.transactionCount} txns</span>
               </div>
             </div>
@@ -256,24 +215,12 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
             <span>Settlement Capital Conservation Bar</span>
           </div>
           <div className="text-[10px] text-neutral-400 font-mono hidden sm:flex items-center gap-3">
-            <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-              Net Bank ({( (breakdown.netBankAmount / (breakdown.grossAmount || 1)) * 100 ).toFixed(1)}%)
-            </span>
-            <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-indigo-500"></span>
-              MDR Fees ({( (breakdown.mdrFeeAmount / (breakdown.grossAmount || 1)) * 100 ).toFixed(1)}%)
-            </span>
-            <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-amber-500"></span>
-              GST ({( (breakdown.gstTaxAmount / (breakdown.grossAmount || 1)) * 100 ).toFixed(1)}%)
-            </span>
-            {breakdown.tdsAmount > 0 && (
-              <span className="flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-violet-500"></span>
-                1% TDS ({( (breakdown.tdsAmount / (breakdown.grossAmount || 1)) * 100 ).toFixed(1)}%)
+            {stackedSlices.map((stage) => (
+              <span key={stage.id} className="flex items-center gap-1">
+                <span className={`w-2 h-2 rounded-full ${stage.color.barBg}`}></span>
+                {stage.shortLabel} ({stage.shareOfGross}%)
               </span>
-            )}
+            ))}
           </div>
         </div>
 
@@ -283,24 +230,25 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
           role="progressbar"
           aria-label="Settlement capital conservation distribution"
         >
-          {stackedSlices.map(({ stage, widthPct, barColor }) => {
+          {stackedSlices.map((stage) => {
             const active = isStageActive(stage);
             return (
               <div
                 key={stage.id}
-                style={{ width: `${widthPct}%` }}
+                style={{ width: `${stage.shareOfGross}%` }}
                 onClick={() => handleStageClick(stage)}
                 onMouseEnter={() => setHoveredStageId(stage.id)}
                 onMouseLeave={() => setHoveredStageId(null)}
                 role="button"
                 tabIndex={0}
+                aria-pressed={active}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     handleStageClick(stage);
                   }
                 }}
-                className={`${barColor} transition-all rounded-xs cursor-pointer relative ${
+                className={`${stage.color.barBg} min-w-[4px] hover:brightness-125 transition-all rounded-xs cursor-pointer relative ${
                   active ? "ring-2 ring-white" : ""
                 }`}
                 aria-label={`${stage.label}: ${stage.formattedAmount}`}
@@ -309,6 +257,13 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
           })}
         </div>
       </div>
+
+      {waterfall.unlinked_records > 0 && (
+        <p className="text-[11px] text-neutral-400 font-mono">
+          Not in this waterfall: {rows(waterfall.unlinked_records)} with no settlement (net{" "}
+          {formatDecimalINR(waterfall.unlinked_bank_inflow)}).
+        </p>
+      )}
 
       {/* Interactive Tooltip Card on Hover / Selection */}
       {hoveredStage && (
@@ -326,7 +281,7 @@ export const FeeWaterfallBar: React.FC<FeeWaterfallBarProps> = ({
                   </span>
                 )}
                 <span className="text-neutral-400 font-mono text-[11px]">
-                  • {hoveredStage.percentageOfGross.toFixed(2)}% of Gross GMV
+                  • {hoveredStage.shareOfGross}% of Gross GMV
                 </span>
               </div>
               <p className="text-[11px] text-neutral-400 mt-0.5">

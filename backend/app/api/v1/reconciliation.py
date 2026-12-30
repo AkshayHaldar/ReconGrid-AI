@@ -20,7 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import async_session_factory, get_db
 from app.core.locks import lock_batch
+from app.core.security import resolve_secret
 from app.models.reconciliation_log import ReconciliationLog
+from app.repositories.adjustment_repo import AdjustmentRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository, StaleDecisionError
 from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.common import ApiResponse
@@ -30,11 +32,13 @@ from app.schemas.reconciliation import (
     BatchApproveResponse,
     BatchLockStatus,
     ConflictResolveRequest,
+    FeeWaterfallResponse,
     LockBatchRequest,
     ReconciliationRecordItem,
     ReconciliationRecordListResponse,
     ReconciliationStatusResponse,
     ScorecardResponse,
+    SettlementAdjustmentItem,
 )
 from app.services.batch_lock import (
     evaluate_preflight,
@@ -44,6 +48,7 @@ from app.services.batch_lock import (
 from app.services.batch_lock import (
     lock_batch as sign_off_batch,
 )
+from app.services.deductions import effective_rows
 from app.services.diagnostics import DiagnosticsService
 from app.services.export_service import XLSX_MEDIA_TYPE, build_reconciliation_workbook
 from app.services.reconciliation import build_audit_certificate, verify_batch_audit_chain
@@ -55,6 +60,7 @@ from app.services.tally_export import (
     build_tally_xml,
 )
 from app.services.tax_schedule import TaxSchedule, tax_schedule_csv_rows
+from app.services.waterfall import WaterfallStage, build_fee_waterfall, stage_settlement_ids
 from app.utils.money import to_decimal
 
 router = APIRouter(prefix="/reconciliation", tags=["Reconciliation Ledger"])
@@ -187,7 +193,7 @@ async def export_audit_certificate(
 ):
     """Downloads a JSON Audit Compliance Certificate for the batch (HMAC-signed when AUDIT_SIGNING_KEY is set)."""
     result = await verify_batch_audit_chain(ReconciliationRepository(db), batch_id)
-    certificate = build_audit_certificate(batch_id, result, settings.AUDIT_SIGNING_KEY)
+    certificate = build_audit_certificate(batch_id, result, resolve_secret(settings.AUDIT_SIGNING_KEY))
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", batch_id)
     return Response(
         content=json.dumps(certificate, indent=2),
@@ -218,6 +224,9 @@ async def get_reconciliation_records(
     to_date: str | None = Query(
         default=None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="Filter to date (YYYY-MM-DD) in IST"
     ),
+    waterfall_stage: WaterfallStage | None = Query(
+        default=None, description="Only the rows behind one card of the batch's fee waterfall (its count and total)"
+    ),
     db: AsyncSession = Depends(get_db),
 ):
     """Returns filtered, paginated reconciliation records for the ledger table."""
@@ -230,6 +239,11 @@ async def get_reconciliation_records(
                 raise HTTPException(status_code=400, detail="Invalid calendar date; use YYYY-MM-DD.") from exc
     if from_date and to_date and from_date > to_date:
         raise HTTPException(status_code=400, detail="Start date must not be after end date.")
+    stage_settlements = None
+    if waterfall_stage is not None:
+        # The same full-batch reading the waterfall endpoint counts from, so the rows match its figures.
+        batch_logs, refund_totals = await _logs_and_refund_totals(db, batch_id)
+        stage_settlements = stage_settlement_ids(waterfall_stage, batch_logs, refund_totals=refund_totals)
     repo = ReconciliationRepository(db)
     next_cursor, has_more = None, False
     if limit is not None or cursor is not None or anchor_id is not None:
@@ -247,6 +261,8 @@ async def get_reconciliation_records(
                 settlement_id,
                 from_date,
                 to_date,
+                waterfall_stage=waterfall_stage or "",
+                stage_settlement_ids=stage_settlements,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -261,8 +277,24 @@ async def get_reconciliation_records(
             page_size=page_size,
             from_date=from_date,
             to_date=to_date,
+            settlement_ids=stage_settlements,
         )
     records = [_map_log_to_item(l) for l in logs]
+    settlement_ids = {r.rzp_settlement_id for r in records if r.rzp_settlement_id}
+    if settlement_ids:
+        adjustments: dict[str, list[SettlementAdjustmentItem]] = {}
+        for row in effective_rows(await AdjustmentRepository(db).list_for_settlements(settlement_ids)):
+            adjustments.setdefault(row.settlement_id or "", []).append(
+                SettlementAdjustmentItem(
+                    adjustment_id=row.adjustment_id,
+                    type=row.type,
+                    amount=to_decimal(row.amount),
+                    status=row.status,
+                    payment_id=row.entity_id,
+                )
+            )
+        for record in records:
+            record.rzp_adjustments = adjustments.get(record.rzp_settlement_id or "", [])
 
     return ApiResponse.ok(
         ReconciliationRecordListResponse(
@@ -303,7 +335,9 @@ async def _append_decision(
     try:
         successors = await repo.append_decisions([(log, changes), *(displaced or [])])
     except StaleDecisionError as error:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Record changed. Refresh the ledger.") from error
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Record changed. Refresh the ledger."
+        ) from error
     successor = await repo.get_by_id(successors[0].id)
     assert successor is not None
     return ApiResponse.ok(_map_log_to_item(successor))
@@ -324,10 +358,15 @@ async def approve_suggested_match(
     log = await _active_decision(repo, record_id)
     if log.match_status != "SUGGESTED":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only suggestions can be approved.")
-    if log.rzp_settlement_id and await repo.has_other_settlement_claim(log, log.rzp_settlement_id, include_suggestions=True):
+    if log.rzp_settlement_id and await repo.has_other_settlement_claim(
+        log, log.rzp_settlement_id, include_suggestions=True
+    ):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Another record claims the same settlement.")
     return await _append_decision(
-        repo, log, match_status="MATCHED", human_action="APPROVED",
+        repo,
+        log,
+        match_status="MATCHED",
+        human_action="APPROVED",
         diagnostic_note=f"{log.diagnostic_note} [Approved by CA{': ' + action_req.note if action_req.note else ''}]",
     )
 
@@ -348,7 +387,9 @@ async def batch_approve_suggested_matches(
     try:
         count = await repo.batch_approve_suggestions(batch_id, request.min_confidence)
     except StaleDecisionError as error:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Records changed. Refresh the ledger.") from error
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Records changed. Refresh the ledger."
+        ) from error
     return ApiResponse.ok(BatchApproveResponse(approved_count=count, batch_id=batch_id))
 
 
@@ -368,7 +409,11 @@ async def deny_suggested_match(
     if log.match_status != "SUGGESTED":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only suggestions can be denied.")
     return await _append_decision(
-        repo, log, match_status="EXCEPTION", human_action="DENIED", diagnostic_type="UNRESOLVED",
+        repo,
+        log,
+        match_status="EXCEPTION",
+        human_action="DENIED",
+        diagnostic_type="UNRESOLVED",
         diagnostic_note=f"Human CA rejected suggestion{': ' + action_req.note if action_req.note else ''}",
     )
 
@@ -403,7 +448,11 @@ async def revert_human_action(
     if diagnostic_type == "UNRESOLVED" and log.rzp_settlement_id is not None:
         diagnostic_type = {"TIER_0": "DATE_AMOUNT_FALLBACK", "TIER_2": "FUZZY_MATCH"}.get(log.match_tier, "EXACT_MATCH")
     return await _append_decision(
-        repo, log, match_status="SUGGESTED", human_action=None, diagnostic_type=diagnostic_type,
+        repo,
+        log,
+        match_status="SUGGESTED",
+        human_action=None,
+        diagnostic_type=diagnostic_type,
         diagnostic_note=f"{log.diagnostic_note} [Reverted by CA{': ' + action_req.note if action_req.note else ''}]",
     )
 
@@ -432,8 +481,14 @@ async def resolve_conflict(
 
     if chosen_setl_id.upper() in {"NONE", "DISMISS", "UNLINK", "EXCEPTION"}:
         return await _append_decision(
-            repo, log, match_status="EXCEPTION", human_action="DISMISSED", diagnostic_type="UNRESOLVED",
-            rzp_settlement_id=None, confidence_score=None, delta_amount=bank_amt,
+            repo,
+            log,
+            match_status="EXCEPTION",
+            human_action="DISMISSED",
+            diagnostic_type="UNRESOLVED",
+            rzp_settlement_id=None,
+            confidence_score=None,
+            delta_amount=bank_amt,
             diagnostic_note=f"Conflict dismissed by CA: unlinked from settlement.{note}",
         )
 
@@ -443,25 +498,39 @@ async def resolve_conflict(
     if target_setl is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Settlement not found")
     if await repo.has_other_settlement_claim(log, target_setl.id, include_suggestions=False):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Another record already matches this settlement.")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Another record already matches this settlement."
+        )
 
     bank_ref = (log.bank_transaction.utr or f"ID:{log.bank_tx_id[:8]}") if log.bank_transaction else log.id
     competing_logs = await repo.get_competing_conflict_logs(log.batch_id, target_setl.id, log.id)
     displaced: list[tuple[ReconciliationLog, dict[str, object]]] = [
-        (comp, {
-            "match_status": "EXCEPTION", "human_action": "AUTO_DISPLACED", "diagnostic_type": "UNRESOLVED",
-            "rzp_settlement_id": None, "confidence_score": None,
-            "delta_amount": to_decimal(comp.bank_transaction.amount) if comp.bank_transaction else to_decimal(0),
-            "diagnostic_note": (
-                f"Settlement {target_setl.settlement_id} was manually allocated to bank row ({bank_ref}). "
-                "Transferred to EXCEPTION for separate audit."
-            ),
-        })
+        (
+            comp,
+            {
+                "match_status": "EXCEPTION",
+                "human_action": "AUTO_DISPLACED",
+                "diagnostic_type": "UNRESOLVED",
+                "rzp_settlement_id": None,
+                "confidence_score": None,
+                "delta_amount": to_decimal(comp.bank_transaction.amount) if comp.bank_transaction else to_decimal(0),
+                "diagnostic_note": (
+                    f"Settlement {target_setl.settlement_id} was manually allocated to bank row ({bank_ref}). "
+                    "Transferred to EXCEPTION for separate audit."
+                ),
+            },
+        )
         for comp in competing_logs
     ]
     return await _append_decision(
-        repo, log, displaced=displaced, rzp_settlement_id=target_setl.id, match_status="MATCHED",
-        human_action="RESOLVED", confidence_score=1.00, delta_amount=abs(bank_amt - to_decimal(target_setl.amount)),
+        repo,
+        log,
+        displaced=displaced,
+        rzp_settlement_id=target_setl.id,
+        match_status="MATCHED",
+        human_action="RESOLVED",
+        confidence_score=1.00,
+        delta_amount=abs(bank_amt - to_decimal(target_setl.amount)),
         diagnostic_note=f"Conflict manually resolved to {target_setl.settlement_id}.{note}",
     )
 
@@ -707,22 +776,37 @@ async def export_tally_xml(
     )
 
 
-async def _batch_tax_schedule(db: AsyncSession, batch_id: str, intra_state: bool) -> TaxSchedule:
+async def _logs_and_refund_totals(db: AsyncSession, batch_id: str) -> tuple[list, dict[str, Decimal]]:
+    """Every active log of the batch and the processed refunds of the settlements they reference."""
     repo = ReconciliationRepository(db)
     logs = await _all_active_logs(repo, batch_id)
     settlement_ids = {log.rzp_settlement.settlement_id for log in logs if log.rzp_settlement is not None}
     locked = await repo.get_locked_batch(batch_id)
     if locked is not None:
-        # A refund that arrives after sign-off must not change the signed-off schedule.
-        refund_totals = {key: Decimal(value) for key, value in (locked.refund_snapshot or {}).items()}
-    else:
-        refund_totals = await SettlementRepository(db).get_processed_refund_totals(settlement_ids)
+        # A refund that arrives after sign-off must not change the signed-off figures.
+        return logs, {key: Decimal(value) for key, value in (locked.refund_snapshot or {}).items()}
+    return logs, await SettlementRepository(db).get_processed_refund_totals(settlement_ids)
+
+
+async def _batch_tax_schedule(db: AsyncSession, batch_id: str, intra_state: bool) -> TaxSchedule:
+    logs, refund_totals = await _logs_and_refund_totals(db, batch_id)
     return DiagnosticsService.calculate_batch_tax_schedule(
         batch_id,
         logs,
         intra_state=intra_state,
         refund_totals=refund_totals,
     )
+
+
+@router.get("/{batch_id}/waterfall", response_model=ApiResponse[FeeWaterfallResponse])
+async def get_fee_waterfall(
+    batch_id: str = "default",
+    db: AsyncSession = Depends(get_db),
+):
+    """Fee and tax waterfall over every active record of the batch, independent of ledger filters and paging."""
+    logs, refund_totals = await _logs_and_refund_totals(db, batch_id)
+    waterfall = build_fee_waterfall(batch_id, logs, refund_totals=refund_totals)
+    return ApiResponse.ok(FeeWaterfallResponse.model_validate(waterfall))
 
 
 @router.get("/{batch_id}/tax-schedule")

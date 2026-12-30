@@ -15,6 +15,7 @@ class QaAskRequest(BaseModel):
     query: str
     context_record_id: str | None = None
     history: list[MessageHistoryItem] | None = None
+    batch_id: str = "default"
 
 
 class QaAskResponse(BaseModel):

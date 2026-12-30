@@ -17,21 +17,32 @@ from app.models.reconciliation_log import ReconciliationLog
 
 async def test_single_human_decisions_append_history_and_undo_the_active_successor(db_session: AsyncSession):
     bank = BankTransaction(
-        id="audit-bank", batch_id="audit", row_hash="audit-human-actions",
-        date=datetime(2026, 11, 26, tzinfo=UTC), amount=Decimal("100.00"), direction="CREDIT", description="Audit fixture",
+        id="audit-bank",
+        batch_id="audit",
+        row_hash="audit-human-actions",
+        date=datetime(2026, 11, 26, tzinfo=UTC),
+        amount=Decimal("100.00"),
+        direction="CREDIT",
+        description="Audit fixture",
     )
     original = ReconciliationLog(
-        id="audit-original", bank_tx_id=bank.id, batch_id="audit", match_status="SUGGESTED",
-        match_tier="TIER_2", confidence_score=0.95, diagnostic_type="FUZZY_MATCH", diagnostic_note="Initial suggestion",
+        id="audit-original",
+        bank_tx_id=bank.id,
+        batch_id="audit",
+        match_status="SUGGESTED",
+        match_tier="TIER_2",
+        confidence_score=0.95,
+        diagnostic_type="FUZZY_MATCH",
+        diagnostic_note="Initial suggestion",
     )
     db_session.add_all((bank, original))
     await db_session.commit()
     route = "/api/v1/reconciliation/records"
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        approvals = await asyncio.gather(*(
-            client.post(f"{route}/{original.id}/approve", json={"note": "Reviewed"}) for _ in range(2)
-        ))
+        approvals = await asyncio.gather(
+            *(client.post(f"{route}/{original.id}/approve", json={"note": "Reviewed"}) for _ in range(2))
+        )
         assert sorted(response.status_code for response in approvals) == [200, 409]
         response = next(response for response in approvals if response.status_code == 200)
         approved = response.json()["data"]
@@ -55,7 +66,11 @@ async def test_single_human_decisions_append_history_and_undo_the_active_success
         reverted_denial = response.json()["data"]
         assert reverted_denial["match_status"] == "SUGGESTED" and reverted_denial["human_action"] is None
         assert (await client.post(f"{route}/{reverted_denial['id']}/revert", json={})).status_code == 409
-        assert (await client.post(f"{route}/{reverted_denial['id']}/resolve-conflict", json={"chosen_settlement_id": "DISMISS"})).status_code == 409
+        assert (
+            await client.post(
+                f"{route}/{reverted_denial['id']}/resolve-conflict", json={"chosen_settlement_id": "DISMISS"}
+            )
+        ).status_code == 409
 
     await db_session.refresh(original)
     assert original.superseded and original.superseded_by_id == approved["id"]
@@ -69,24 +84,49 @@ async def test_single_human_decisions_append_history_and_undo_the_active_success
 async def test_reverting_denial_preserves_another_active_settlement_claim(db_session: AsyncSession, active_claim: str):
     now = datetime.now(UTC)
     settlement = RazorpaySettlement(
-        id="claimed-settlement", settlement_id="setl_active_claim", amount=Decimal("100.00"), settlement_created_at=now,
+        id="claimed-settlement",
+        settlement_id="setl_active_claim",
+        amount=Decimal("100.00"),
+        settlement_created_at=now,
     )
     denied_tx = BankTransaction(
-        id="denied-tx", batch_id="revert-claim", row_hash="denied-tx", date=now,
-        amount=Decimal("100.00"), direction="CREDIT", description="Denied transaction",
+        id="denied-tx",
+        batch_id="revert-claim",
+        row_hash="denied-tx",
+        date=now,
+        amount=Decimal("100.00"),
+        direction="CREDIT",
+        description="Denied transaction",
     )
     claimant_tx = BankTransaction(
-        id="claimant-tx", batch_id="revert-claim", row_hash="claimant-tx", date=now,
-        amount=Decimal("100.00"), direction="CREDIT", description="Claimant transaction",
+        id="claimant-tx",
+        batch_id="revert-claim",
+        row_hash="claimant-tx",
+        date=now,
+        amount=Decimal("100.00"),
+        direction="CREDIT",
+        description="Claimant transaction",
     )
     denied = ReconciliationLog(
-        id="denied-log", batch_id="revert-claim", bank_tx_id=denied_tx.id, rzp_settlement_id=settlement.id,
-        match_status="EXCEPTION", human_action="DENIED", match_tier="TIER_2",
-        diagnostic_type="UNRESOLVED", diagnostic_note="Suggestion denied",
+        id="denied-log",
+        batch_id="revert-claim",
+        bank_tx_id=denied_tx.id,
+        rzp_settlement_id=settlement.id,
+        match_status="EXCEPTION",
+        human_action="DENIED",
+        match_tier="TIER_2",
+        diagnostic_type="UNRESOLVED",
+        diagnostic_note="Suggestion denied",
     )
     claimant = ReconciliationLog(
-        id="claimant-log", batch_id="revert-claim", bank_tx_id=claimant_tx.id, rzp_settlement_id=settlement.id,
-        match_status=active_claim, match_tier="TIER_2", diagnostic_type="FUZZY_MATCH", diagnostic_note="Active claim",
+        id="claimant-log",
+        batch_id="revert-claim",
+        bank_tx_id=claimant_tx.id,
+        rzp_settlement_id=settlement.id,
+        match_status=active_claim,
+        match_tier="TIER_2",
+        diagnostic_type="FUZZY_MATCH",
+        diagnostic_note="Active claim",
     )
     db_session.add_all((settlement, denied_tx, claimant_tx, denied, claimant))
     await db_session.commit()

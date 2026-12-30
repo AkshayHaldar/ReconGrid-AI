@@ -1,6 +1,6 @@
 """Reconciliation repository layer for immutable logs and ledger queries."""
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -102,11 +102,13 @@ class ReconciliationRepository:
 
     async def lock_human_decisions(self, batch_id: str) -> None:
         if self.session.get_bind().dialect.name == "postgresql":
-            await self.session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:batch))"),
-                                       {"batch": f"recon-audit:{batch_id}"})
+            await self.session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:batch))"), {"batch": f"recon-audit:{batch_id}"}
+            )
 
     async def append_decisions(
-        self, transitions: Sequence[tuple[ReconciliationLog, dict[str, object]]],
+        self,
+        transitions: Sequence[tuple[ReconciliationLog, dict[str, object]]],
     ) -> list[ReconciliationLog]:
         """Supersede parents, then append their successors in the same transaction."""
         replacements = {}
@@ -141,19 +143,24 @@ class ReconciliationRepository:
             }
         return await self.add_logs_bulk([replacements[current.id] for current, _ in transitions])
 
-    async def has_other_settlement_claim(self, current: ReconciliationLog, settlement_id: str, *, include_suggestions: bool) -> bool:
+    async def has_other_settlement_claim(
+        self, current: ReconciliationLog, settlement_id: str, *, include_suggestions: bool
+    ) -> bool:
         statuses = ("MATCHED", "SUGGESTED") if include_suggestions else ("MATCHED",)
-        return await self.session.scalar(
-            select(ReconciliationLog.id)
-            .where(
-                ReconciliationLog.batch_id == current.batch_id,
-                ReconciliationLog.rzp_settlement_id == settlement_id,
-                ReconciliationLog.superseded.is_(False),
-                ReconciliationLog.match_status.in_(statuses),
-                ReconciliationLog.id != current.id,
+        return (
+            await self.session.scalar(
+                select(ReconciliationLog.id)
+                .where(
+                    ReconciliationLog.batch_id == current.batch_id,
+                    ReconciliationLog.rzp_settlement_id == settlement_id,
+                    ReconciliationLog.superseded.is_(False),
+                    ReconciliationLog.match_status.in_(statuses),
+                    ReconciliationLog.id != current.id,
+                )
+                .limit(1)
             )
-            .limit(1)
-        ) is not None
+            is not None
+        )
 
     async def batch_approve_suggestions(self, batch_id: str, min_confidence: float) -> int:
         """Append approvals for suggestions with no competing settlement claim."""
@@ -170,21 +177,27 @@ class ReconciliationRepository:
             .group_by(ReconciliationLog.rzp_settlement_id)
             .having(func.count() > 1)
         )
-        stmt = (
-            select(ReconciliationLog)
-            .where(
-                ReconciliationLog.batch_id == batch_id,
-                ReconciliationLog.match_status == "SUGGESTED",
-                ReconciliationLog.confidence_score >= min_confidence,
-                ReconciliationLog.superseded.is_(False),
-                or_(ReconciliationLog.rzp_settlement_id.is_(None), ReconciliationLog.rzp_settlement_id.not_in(competing)),
-            )
+        stmt = select(ReconciliationLog).where(
+            ReconciliationLog.batch_id == batch_id,
+            ReconciliationLog.match_status == "SUGGESTED",
+            ReconciliationLog.confidence_score >= min_confidence,
+            ReconciliationLog.superseded.is_(False),
+            or_(ReconciliationLog.rzp_settlement_id.is_(None), ReconciliationLog.rzp_settlement_id.not_in(competing)),
         )
         candidates = (await self.session.scalars(stmt)).all()
-        decisions = await self.append_decisions([
-            (row, {"match_status": "MATCHED", "human_action": "APPROVED", "diagnostic_note": row.diagnostic_note + suffix})
-            for row in candidates
-        ])
+        decisions = await self.append_decisions(
+            [
+                (
+                    row,
+                    {
+                        "match_status": "MATCHED",
+                        "human_action": "APPROVED",
+                        "diagnostic_note": row.diagnostic_note + suffix,
+                    },
+                )
+                for row in candidates
+            ]
+        )
         return len(decisions)
 
     async def stream_chain_rows(self, batch_id: str) -> AsyncIterator[Row[Any]]:
@@ -221,6 +234,16 @@ class ReconciliationRepository:
             ReconciliationLog.match_status.in_(("MATCHED", "SUGGESTED", "CONFLICT")),
         )
         return (await self.session.execute(stmt)).scalars().all()
+
+    async def get_undecided_rows_on(self, batch_id: str, settlement_db_ids: set[str]) -> set[str]:
+        """Bank rows currently on these settlements, exceptions included, that no person has acted on."""
+        stmt = select(ReconciliationLog.bank_tx_id).where(
+            ReconciliationLog.batch_id == batch_id,
+            ReconciliationLog.superseded.is_(False),
+            ReconciliationLog.human_action.is_(None),
+            ReconciliationLog.rzp_settlement_id.in_(settlement_db_ids),
+        )
+        return set((await self.session.scalars(stmt)).all())
 
     async def get_active_status_map(self, batch_id: str) -> dict[str, str]:
         """Lightweight query returning bank_tx_id -> match_status without loading full ORM entity graphs."""
@@ -265,9 +288,12 @@ class ReconciliationRepository:
         page_size: int = 100,
         from_date: str | None = None,
         to_date: str | None = None,
+        settlement_ids: Collection[str] | None = None,
     ) -> tuple[Sequence[ReconciliationLog], int]:
         """Queries active (non-superseded) logs with filters, search, and pagination."""
-        base_query = self._filtered_logs(batch_id, status_filter, search, from_date=from_date, to_date=to_date)
+        base_query = self._filtered_logs(
+            batch_id, status_filter, search, from_date=from_date, to_date=to_date, settlement_ids=settlement_ids
+        )
 
         # Count query
         count_stmt = select(func.count()).select_from(base_query.subquery())
@@ -318,6 +344,7 @@ class ReconciliationRepository:
         settlement_id="",
         from_date=None,
         to_date=None,
+        settlement_ids: Collection[str] | None = None,
     ):
         base_query = (
             select(ReconciliationLog)
@@ -350,6 +377,9 @@ class ReconciliationRepository:
             base_query = base_query.where(ReconciliationLog.diagnostic_type == diagnostic)
         if settlement_id:
             base_query = base_query.where(ReconciliationLog.rzp_settlement_id == settlement_id)
+        if settlement_ids is not None:
+            # Rows linked to any of these settlements (a waterfall card); an empty set matches nothing.
+            base_query = base_query.where(ReconciliationLog.rzp_settlement_id.in_(sorted(settlement_ids)))
         if from_date and from_date.strip():
             try:
                 ist = ZoneInfo("Asia/Kolkata")
@@ -384,6 +414,8 @@ class ReconciliationRepository:
         settlement_id="",
         from_date=None,
         to_date=None,
+        waterfall_stage="",
+        stage_settlement_ids: Collection[str] | None = None,
     ):
         columns = {
             "date": BankTransaction.date,
@@ -396,7 +428,9 @@ class ReconciliationRepository:
             raise ValueError("Invalid pagination sort, direction or limit")
         if cursor and anchor_id:
             raise ValueError("Use either cursor or anchor_id, not both")
-        base = self._filtered_logs(batch_id, status_filter, search, diagnostic, settlement_id, from_date, to_date)
+        base = self._filtered_logs(
+            batch_id, status_filter, search, diagnostic, settlement_id, from_date, to_date, stage_settlement_ids
+        )
         scope = query_scope(
             batch_id,
             status_filter.upper(),
@@ -407,6 +441,7 @@ class ReconciliationRepository:
             settlement_id,
             from_date or "",
             to_date or "",
+            waterfall_stage,
         )
         column = columns[sort]
         position = decode_cursor(cursor, scope, sort) if cursor else None

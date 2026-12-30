@@ -326,9 +326,7 @@ def test_additional_bank_dialects_share_csv_and_pdf_table_mapping(fixture, refer
     pdf_rows = BankPdfParser._extract_tables_from_page(pdf_page, 1)
 
     for rows in (csv_rows, pdf_rows):
-        assert [
-            (row["date"].strftime("%Y-%m-%d"), row["amount"], row["direction"], row["utr"]) for row in rows
-        ] == [
+        assert [(row["date"].strftime("%Y-%m-%d"), row["amount"], row["direction"], row["utr"]) for row in rows] == [
             ("2026-08-24", Decimal("650.75"), "CREDIT", reference + "0001"),
             ("2026-08-25", Decimal("49.50"), "DEBIT", reference + "0002"),
         ]
@@ -337,12 +335,14 @@ def test_additional_bank_dialects_share_csv_and_pdf_table_mapping(fixture, refer
 
 def test_pdf_explicit_direction_and_placeholder_instrument():
     pdf_page = MagicMock()
-    pdf_page.extract_tables.return_value = [[
-        ["Date", "Remarks", "Instrument ID", "Amount (INR)", "Debit/Credit", "Balance Amount"],
-        ["24-Aug-2026", "Transfer BOBTEST1111", "000000", "42.75", "Debit", "57.25"],
-    ]]
+    pdf_page.extract_tables.return_value = [
+        [
+            ["Date", "Remarks", "Instrument ID", "Amount (INR)", "Debit/Credit", "Balance Amount"],
+            ["24-Aug-2026", "Transfer BOBTEST1111", "000000", "42.75", "Debit", "57.25"],
+        ]
+    ]
 
-    row, = BankPdfParser._extract_tables_from_page(pdf_page, 1)
+    (row,) = BankPdfParser._extract_tables_from_page(pdf_page, 1)
 
     assert (row["amount"], row["direction"], row["utr"]) == (Decimal("42.75"), "DEBIT", "BOBTEST1111")
 

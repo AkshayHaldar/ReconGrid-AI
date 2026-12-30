@@ -22,9 +22,11 @@ from app.core.locks import lock_batch, lock_ledger_freeze
 from app.core.logging import logger
 from app.core.security import resolve_secret
 from app.models.razorpay_settlement import RazorpaySettlement
+from app.repositories.adjustment_repo import AdjustmentRepository
 from app.repositories.bank_repo import BankRepository
 from app.repositories.reconciliation_repo import ReconciliationRepository
 from app.repositories.settlement_repo import SettlementRepository
+from app.schemas.adjustment import RazorpayReportAdjustment
 from app.schemas.razorpay import RazorpayRefundPayload, RazorpaySyncResponse
 from app.services.batch_lock import BatchLockedError
 from app.services.reconciliation import ReconciliationEngine
@@ -99,6 +101,7 @@ class RazorpayClient:
         self.settlement_repo = SettlementRepository(session)
         self.bank_repo = BankRepository(session)
         self.recon_repo = ReconciliationRepository(session)
+        self.adjustment_repo = AdjustmentRepository(session)
         self.engine = ReconciliationEngine(self.recon_repo)
         self.base_url = "https://api.razorpay.com/v1"
 
@@ -209,7 +212,12 @@ class RazorpayClient:
         retry=retry_if_exception(_is_transient_refund_fetch_error),
     )
     async def _fetch_refunds_page(
-        self, client: httpx.AsyncClient, count: int, skip: int, *, settlement_month: date | None = None,
+        self,
+        client: httpx.AsyncClient,
+        count: int,
+        skip: int,
+        *,
+        settlement_month: date | None = None,
     ) -> list[dict[str, Any]]:
         endpoint = "refunds"
         params = {"count": count, "skip": skip}
@@ -253,7 +261,10 @@ class RazorpayClient:
         return records
 
     async def sync_refunds(
-        self, count_limit: int = 100, *, settlements: Sequence[RazorpaySettlement] | None = None,
+        self,
+        count_limit: int = 100,
+        *,
+        settlements: Sequence[RazorpaySettlement] | None = None,
     ) -> int:
         if not settings.RAZORPAY_KEY_ID or settings.RAZORPAY_KEY_ID.startswith("rzp_test_sample"):
             return 0
@@ -294,14 +305,13 @@ class RazorpayClient:
             candidates.append(stored if stored.tzinfo is not None else stored.replace(tzinfo=UTC))
         return min(candidates, default=None)
 
-    async def _fetch_refund_links(
-        self, settlements: Sequence[RazorpaySettlement], start_month: date
-    ) -> dict[str, str]:
+    async def _fetch_refund_links(self, settlements: Sequence[RazorpaySettlement], start_month: date) -> dict[str, str]:
         """Refund id to payout id, as attested by the settlement report. Reads from Razorpay only."""
         # Only the settlement report attests which payout absorbed a refund.
         known_payouts = {
             item.settlement_id: _razorpay_month(item.settlement_created_at)
-            for item in settlements if item.is_test_mode == settings.IS_TEST_MODE
+            for item in settlements
+            if item.is_test_mode == settings.IS_TEST_MODE
         }
         months = {month for month in known_payouts.values() if month >= start_month}
         if not months:
@@ -316,8 +326,10 @@ class RazorpayClient:
                         refund_id = row.get("entity_id")
                         settlement_id = row.get("settlement_id")
                         if (
-                            row.get("type") == "refund" and row.get("settled") is True
-                            and row.get("currency") == "INR" and isinstance(refund_id, str)
+                            row.get("type") == "refund"
+                            and row.get("settled") is True
+                            and row.get("currency") == "INR"
+                            and isinstance(refund_id, str)
                             and isinstance(settlement_id, str)
                         ):
                             links.setdefault(refund_id, set()).add(settlement_id)
@@ -332,6 +344,40 @@ class RazorpayClient:
             for settlement_id in settlement_ids
             if settlement_id in known_payouts
         }
+
+    async def sync_adjustments(self, settlements: Sequence[RazorpaySettlement]) -> set[str]:
+        """Store the report's adjustment rows for these payouts; returns the settlements that have any."""
+        if not settings.RAZORPAY_KEY_ID or settings.RAZORPAY_KEY_ID.startswith("rzp_test_sample"):
+            return set()
+        known = {item.settlement_id for item in settlements if item.is_test_mode == settings.IS_TEST_MODE}
+        months = {_razorpay_month(item.settlement_created_at) for item in settlements if item.settlement_id in known}
+        records: list[tuple[dict[str, Any], str | None]] = []
+        async with httpx.AsyncClient() as client:
+            for month in sorted(months):
+                offset = 0
+                while True:
+                    page = await self._fetch_refunds_page(client, 1000, offset, settlement_month=month)
+                    for row in page:
+                        if (
+                            row.get("type") == "adjustment"
+                            and row.get("settled") is True
+                            and row.get("currency") == "INR"
+                            and row.get("settlement_id") in known
+                        ):
+                            adjustment = RazorpayReportAdjustment.model_validate(row)
+                            records.append((adjustment.to_record(row), adjustment.dispute_id))
+                    if len(page) < 1000:
+                        break
+                    offset += len(page)
+
+        # Everything is fetched and validated before the first write.
+        affected = set()
+        for record, dispute_id in records:
+            await self.adjustment_repo.upsert(record)
+            if dispute_id:
+                await self.adjustment_repo.link_dispute(dispute_id, record["settlement_id"])
+            affected.add(record["settlement_id"])
+        return affected
 
     async def sync_settlements(
         self,
@@ -404,6 +450,12 @@ class RazorpayClient:
             await self.sync_refunds(count_limit, settlements=all_settlements)
         except (httpx.HTTPError, RazorpayFetchError, ValidationError) as error:
             logger.warning("razorpay_refund_sync_failed", error_type=type(error).__name__)
+        fetched_ids = {record["settlement_id"] for record in settlement_records}
+        try:
+            await self.sync_adjustments([s for s in all_settlements if s.settlement_id in fetched_ids])
+        # ValueError covers validation failures and a row that conflicts with a stored payment ID.
+        except (httpx.HTTPError, RazorpayFetchError, ValueError) as error:
+            logger.warning("razorpay_adjustment_sync_failed", error_type=type(error).__name__)
 
         # Take the lock again and re-read, so the reconcile sees whatever other writers committed meanwhile.
         await self.session.commit()

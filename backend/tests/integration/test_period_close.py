@@ -573,12 +573,27 @@ async def test_refund_sync_calls_razorpay_before_taking_the_freeze_lock(db_sessi
     async def page(self, client, count, skip, *, settlement_month=None):
         events.append("http")
         if settlement_month is None:
-            return [{"id": "rfnd_1", "payment_id": "pay_1", "currency": "INR", "amount": 2500,
-                     "status": "processed", "created_at": created}]
+            return [
+                {
+                    "id": "rfnd_1",
+                    "payment_id": "pay_1",
+                    "currency": "INR",
+                    "amount": 2500,
+                    "status": "processed",
+                    "created_at": created,
+                }
+            ]
         if report_fails:
             raise RazorpayFetchError("report unavailable")
-        return [{"type": "refund", "settled": True, "currency": "INR",
-                 "entity_id": "rfnd_1", "settlement_id": "setl_closed"}]
+        return [
+            {
+                "type": "refund",
+                "settled": True,
+                "currency": "INR",
+                "entity_id": "rfnd_1",
+                "settlement_id": "setl_closed",
+            }
+        ]
 
     monkeypatch.setattr(RazorpayClient, "_fetch_refunds_page", page)
     client = RazorpayClient(db_session)
