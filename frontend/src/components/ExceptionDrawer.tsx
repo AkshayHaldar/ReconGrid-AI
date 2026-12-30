@@ -22,24 +22,39 @@ interface ExceptionDrawerProps {
   onClose: () => void;
 }
 
-function CopyButton({ text, label }: { text: string; label: string }) {
-  const [copied, setCopied] = useState(false);
+function CopyButton({ text, label, context }: { text: string; label: string; context?: string }) {
+  const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const copied = status === "copied";
 
   useEffect(() => {
     if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1500);
+    const timer = setTimeout(() => setStatus("idle"), 1500);
     return () => clearTimeout(timer);
   }, [copied]);
+
+  async function copy() {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        setStatus("failed");
+        return;
+      }
+      await navigator.clipboard.writeText(text);
+      setStatus("copied");
+    } catch {
+      setStatus("failed");
+    }
+  }
 
   return (
     <button
       type="button"
       disabled={copied}
-      onClick={() => navigator.clipboard?.writeText(text).then(() => setCopied(true), () => setCopied(false))}
+      onClick={copy}
       className="flex items-center gap-1 p-0.5 text-[10px] lowercase text-neutral-400 hover:text-neutral-200"
     >
       {copied ? <CheckCheck className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-      {copied ? "Copied" : label}
+      {copied ? "Copied" : status === "failed" ? "Copy failed. Retry" : label}
+      {context && <span className="sr-only"> {context}</span>}
     </button>
   );
 }
@@ -132,7 +147,7 @@ export const ExceptionDrawer: React.FC<ExceptionDrawerProps> = ({
                   Bank Statement Ledger Data
                 </span>
                 {record.raw_csv_row && (
-                  <CopyButton key={record.id} text={JSON.stringify(record.raw_csv_row, null, 2)} label="Copy JSON" />
+                  <CopyButton key={record.id} text={JSON.stringify(record.raw_csv_row, null, 2)} label="Copy JSON" context="for bank statement" />
                 )}
               </div>
 
@@ -173,7 +188,7 @@ export const ExceptionDrawer: React.FC<ExceptionDrawerProps> = ({
                   Linked Razorpay Gateway Payload
                 </span>
                 {record.raw_rzp_payload && (
-                  <CopyButton key={record.id} text={JSON.stringify(record.raw_rzp_payload, null, 2)} label="Copy JSON" />
+                  <CopyButton key={record.id} text={JSON.stringify(record.raw_rzp_payload, null, 2)} label="Copy JSON" context="for Razorpay payload" />
                 )}
               </div>
 
