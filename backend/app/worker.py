@@ -3,7 +3,8 @@
 The webhook route commits every accepted settlement and refund event as a QUEUED ProcessedWebhookEvent
 before it answers, so that table is the outbox. This loop polls it and hands each event to the same
 reconcile_webhook_event the API uses. That function claims the event under the batch lock and checks it
-is still QUEUED, so an event is processed once even when the API and several workers race for it.
+is still QUEUED, so an event is processed once even when the API and several workers race for it. The
+worker also periodically syncs Razorpay settlements and retries batches with pending settlement rows.
 """
 
 import asyncio
@@ -18,6 +19,7 @@ from app.core.config import settings
 from app.core.database import engine
 from app.core.logging import logger, setup_logging
 from app.models.webhook_event import ProcessedWebhookEvent
+from app.services.razorpay_client import RazorpayClient
 
 POLL_BATCH_SIZE = 50
 
@@ -73,15 +75,33 @@ async def drain_once(stale_after: float | None = None, limit: int = POLL_BATCH_S
     return processed
 
 
+async def sync_pending_settlements_once() -> int:
+    """Run one scheduled settlement sync using a worker-owned database session."""
+    async with webhooks.async_session_factory() as db:
+        return await RazorpayClient(db).sync_pending_settlements()
+
+
 async def run_worker(stop: asyncio.Event) -> None:
-    """Poll the outbox until stop is set. An event in progress finishes before the loop exits."""
+    """Poll the outbox and periodically retry pending settlement rows until stopped."""
+    loop = asyncio.get_running_loop()
+    next_settlement_sync = loop.time()
     logger.info(
         "webhook_worker_started",
         inline_reconcile=settings.WEBHOOK_INLINE_RECONCILE,
         stale_after_seconds=stale_after_seconds(),
         poll_seconds=settings.WEBHOOK_WORKER_POLL_SECONDS,
+        pending_settlement_sync_enabled=settings.PENDING_SETTLEMENT_SYNC_ENABLED,
+        pending_settlement_sync_interval_seconds=settings.PENDING_SETTLEMENT_SYNC_INTERVAL_SECONDS,
     )
     while not stop.is_set():
+        if settings.PENDING_SETTLEMENT_SYNC_ENABLED and loop.time() >= next_settlement_sync:
+            try:
+                reconciled_batches = await sync_pending_settlements_once()
+                logger.info("scheduled_settlement_sync_completed", reconciled_batches=reconciled_batches)
+            except Exception:
+                logger.exception("scheduled_settlement_sync_failed")
+            next_settlement_sync = loop.time() + settings.PENDING_SETTLEMENT_SYNC_INTERVAL_SECONDS
+
         processed = 0
         try:
             processed = await drain_once()
@@ -90,8 +110,11 @@ async def run_worker(stop: asyncio.Event) -> None:
         if processed:
             logger.info("webhook_worker_processed", count=processed)
             continue  # more may be waiting, poll again right away
+        wait_seconds = settings.WEBHOOK_WORKER_POLL_SECONDS
+        if settings.PENDING_SETTLEMENT_SYNC_ENABLED:
+            wait_seconds = min(wait_seconds, max(0.0, next_settlement_sync - loop.time()))
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(stop.wait(), timeout=settings.WEBHOOK_WORKER_POLL_SECONDS)
+            await asyncio.wait_for(stop.wait(), timeout=wait_seconds)
     logger.info("webhook_worker_stopped")
 
 

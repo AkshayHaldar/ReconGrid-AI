@@ -54,7 +54,7 @@ services:
         condition: service_started
 
   worker:
-    # Same image as the backend: drains QUEUED webhook events and recovers ones a crash left behind.
+    # Same image as the backend: drains QUEUED events and runs scheduled pending-settlement sync.
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -65,9 +65,13 @@ services:
       - ENV=${ENV:-development}
       - IS_TEST_MODE=${IS_TEST_MODE:-false}
       - ENABLE_DEMO=${ENABLE_DEMO:-false}
+      - RAZORPAY_KEY_ID=${RAZORPAY_KEY_ID:-}
+      - RAZORPAY_KEY_SECRET=${RAZORPAY_KEY_SECRET:-}
       - WEBHOOK_INLINE_RECONCILE=${WEBHOOK_INLINE_RECONCILE:-false}
       - WEBHOOK_STALE_AFTER_SECONDS=${WEBHOOK_STALE_AFTER_SECONDS:-60}
       - WEBHOOK_WORKER_POLL_SECONDS=${WEBHOOK_WORKER_POLL_SECONDS:-5}
+      - PENDING_SETTLEMENT_SYNC_ENABLED=${PENDING_SETTLEMENT_SYNC_ENABLED:-true}
+      - PENDING_SETTLEMENT_SYNC_INTERVAL_SECONDS=${PENDING_SETTLEMENT_SYNC_INTERVAL_SECONDS:-300}
     command: python -m app.worker
     depends_on:
       postgres:

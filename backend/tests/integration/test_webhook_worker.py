@@ -82,6 +82,7 @@ def worker_settings(monkeypatch):
     monkeypatch.setattr(settings, "WEBHOOK_INLINE_RECONCILE", True)
     monkeypatch.setattr(settings, "WEBHOOK_STALE_AFTER_SECONDS", 60)
     monkeypatch.setattr(settings, "WEBHOOK_WORKER_POLL_SECONDS", 5.0)
+    monkeypatch.setattr(settings, "PENDING_SETTLEMENT_SYNC_ENABLED", False)
 
 
 @pytest.fixture

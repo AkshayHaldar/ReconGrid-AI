@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     WEBHOOK_STALE_AFTER_SECONDS: int = Field(default=60, ge=0)
     WEBHOOK_WORKER_POLL_SECONDS: float = Field(default=5.0, gt=0)
 
+    # Periodic Razorpay sync also expires unmatched PENDING_SETTLEMENT_DATA rows.
+    PENDING_SETTLEMENT_SYNC_ENABLED: bool = True
+    PENDING_SETTLEMENT_SYNC_INTERVAL_SECONDS: float = Field(default=300.0, gt=0)
+
     # App Config
     ENV: Literal["development", "production", "testing"] = "development"
     DEBUG_ERRORS: bool = False

@@ -385,80 +385,11 @@ class RazorpayClient:
         batch_id: str = "default",
     ) -> RazorpaySyncResponse:
         """Pulls settlements from Razorpay API or test mode fixtures, upserts, and triggers reconciliation."""
-        newly_inserted = 0
-        updated_count = 0
-        total_fetched = 0
-        settlement_records: list[dict] = []
-
-        # If dummy keys or test mode without live credentials, skip external API call and reconcile DB records
-        if settings.RAZORPAY_KEY_ID and not settings.RAZORPAY_KEY_ID.startswith("rzp_test_sample"):
-            async with httpx.AsyncClient() as client:
-                skip = 0
-                page_size = min(count_limit, 100)
-                while True:
-                    data = await self._fetch_settlements_page(client, count=page_size, skip=skip)
-                    items = data.get("items", [])
-                    if not items:
-                        break
-
-                    for item in items:
-                        total_fetched += 1
-                        amount_inr = paise_to_rupees(item.get("amount", 0))
-                        fees_inr = paise_to_rupees(item.get("fees", 0))
-                        tax_inr = paise_to_rupees(item.get("tax", 0))
-                        gross_inr = amount_inr + fees_inr + tax_inr
-
-                        created_ts = item.get("created_at")
-                        dt = datetime.fromtimestamp(created_ts, UTC) if created_ts else datetime.now(UTC)
-
-                        settlement_records.append(
-                            {
-                                "settlement_id": item.get("id"),
-                                "amount": amount_inr,
-                                "gross_amount": gross_inr,
-                                "fees": fees_inr,
-                                "tax": tax_inr,
-                                "utr": item.get("utr"),
-                                "status": item.get("status", "processed"),
-                                "settlement_created_at": dt,
-                                "raw_payload": item,
-                                "is_test_mode": settings.IS_TEST_MODE,
-                            }
-                        )
-
-                    if len(items) < page_size or total_fetched >= count_limit:
-                        break
-                    skip += len(items)
-
-        # The settlement fetch is done; serialize the upserts with other writers of the batch.
-        # Freeze lock before batch lock, the same order as sign-off, so the two cannot deadlock.
-        await lock_ledger_freeze(self.session)
-        await lock_batch(self.session, batch_id)
-
-        # Save to database
-        for s_data in settlement_records:
-            setl, created = await self.settlement_repo.upsert_settlement(s_data)
-            if created:
-                newly_inserted += 1
-            elif created is not None:
-                updated_count += 1
-
-        # sync_refunds calls Razorpay with retries, so commit first and do not hold the lock while it waits.
-        await self.session.commit()
-        all_settlements = await self.settlement_repo.get_all()
-        try:
-            await self.sync_refunds(count_limit, settlements=all_settlements)
-        except (httpx.HTTPError, RazorpayFetchError, ValidationError) as error:
-            logger.warning("razorpay_refund_sync_failed", error_type=type(error).__name__)
-        fetched_ids = {record["settlement_id"] for record in settlement_records}
-        try:
-            await self.sync_adjustments([s for s in all_settlements if s.settlement_id in fetched_ids])
-        # ValueError covers validation failures and a row that conflicts with a stored payment ID.
-        except (httpx.HTTPError, RazorpayFetchError, ValueError) as error:
-            logger.warning("razorpay_adjustment_sync_failed", error_type=type(error).__name__)
+        settlement_records = await self._fetch_settlement_records(count_limit)
+        newly_inserted, updated_count = await self._upsert_settlement_records(settlement_records, batch_id=batch_id)
+        await self._sync_related_settlement_data(count_limit, settlement_records)
 
         # Take the lock again and re-read, so the reconcile sees whatever other writers committed meanwhile.
-        await self.session.commit()
         await lock_batch(self.session, batch_id)
         all_settlements = await self.settlement_repo.get_all()
 
@@ -478,8 +409,116 @@ class RazorpayClient:
                 logger.warning("razorpay_sync_reconciliation_skipped_batch_locked", batch_id=batch_id)
 
         return RazorpaySyncResponse(
-            fetched_count=total_fetched,
+            fetched_count=len(settlement_records),
             newly_inserted=newly_inserted,
             updated_count=updated_count,
             reconciliation_triggered=reconciliation_triggered,
         )
+
+    async def sync_pending_settlements(self, count_limit: int = 100) -> int:
+        """Sync settlements once, then incrementally re-evaluate every batch with pending rows."""
+        settlement_records = await self._fetch_settlement_records(count_limit)
+        await self._upsert_settlement_records(settlement_records)
+        await self._sync_related_settlement_data(count_limit, settlement_records)
+
+        reconciled_batches = 0
+        pending_batch_ids = await self.recon_repo.get_pending_batch_ids()
+        await self.session.commit()
+        for batch_id in pending_batch_ids:
+            try:
+                await lock_batch(self.session, batch_id)
+                bank_txs = await self.bank_repo.get_all_by_batch(batch_id)
+                all_settlements = await self.settlement_repo.get_all()
+                await self.engine.reconcile_batch(
+                    bank_transactions=bank_txs,
+                    settlements=all_settlements,
+                    batch_id=batch_id,
+                    incremental=True,
+                )
+                await self.session.commit()
+                reconciled_batches += 1
+            except BatchLockedError:
+                await self.session.rollback()
+                logger.warning("razorpay_scheduled_sync_skipped_batch_locked", batch_id=batch_id)
+            except Exception:
+                await self.session.rollback()
+                logger.exception("razorpay_scheduled_sync_batch_failed", batch_id=batch_id)
+
+        return reconciled_batches
+
+    async def _fetch_settlement_records(self, count_limit: int) -> list[dict[str, Any]]:
+        """Fetch settlement pages before making any database writes."""
+        total_fetched = 0
+        settlement_records: list[dict[str, Any]] = []
+        if settings.RAZORPAY_KEY_ID and not settings.RAZORPAY_KEY_ID.startswith("rzp_test_sample"):
+            async with httpx.AsyncClient() as client:
+                skip = 0
+                page_size = min(count_limit, 100)
+                while True:
+                    data = await self._fetch_settlements_page(client, count=page_size, skip=skip)
+                    items = data.get("items", [])
+                    if not items:
+                        break
+
+                    for item in items:
+                        total_fetched += 1
+                        amount_inr = paise_to_rupees(item.get("amount", 0))
+                        fees_inr = paise_to_rupees(item.get("fees", 0))
+                        tax_inr = paise_to_rupees(item.get("tax", 0))
+                        gross_inr = amount_inr + fees_inr + tax_inr
+                        created_ts = item.get("created_at")
+                        dt = datetime.fromtimestamp(created_ts, UTC) if created_ts else datetime.now(UTC)
+                        settlement_records.append(
+                            {
+                                "settlement_id": item.get("id"),
+                                "amount": amount_inr,
+                                "gross_amount": gross_inr,
+                                "fees": fees_inr,
+                                "tax": tax_inr,
+                                "utr": item.get("utr"),
+                                "status": item.get("status", "processed"),
+                                "settlement_created_at": dt,
+                                "raw_payload": item,
+                                "is_test_mode": settings.IS_TEST_MODE,
+                            }
+                        )
+
+                    if len(items) < page_size or total_fetched >= count_limit:
+                        break
+                    skip += len(items)
+
+        return settlement_records
+
+    async def _upsert_settlement_records(
+        self, settlement_records: list[dict[str, Any]], *, batch_id: str | None = None
+    ) -> tuple[int, int]:
+        # Freeze lock before batch lock, matching the sign-off lock order.
+        await lock_ledger_freeze(self.session)
+        if batch_id is not None:
+            await lock_batch(self.session, batch_id)
+
+        newly_inserted = 0
+        updated_count = 0
+        for record in settlement_records:
+            _, created = await self.settlement_repo.upsert_settlement(record)
+            if created:
+                newly_inserted += 1
+            elif created is not None:
+                updated_count += 1
+        await self.session.commit()
+        return newly_inserted, updated_count
+
+    async def _sync_related_settlement_data(self, count_limit: int, settlement_records: list[dict[str, Any]]) -> None:
+        """Refresh refunds and adjustments after settlement writes have committed."""
+        all_settlements = await self.settlement_repo.get_all()
+        try:
+            await self.sync_refunds(count_limit, settlements=all_settlements)
+        except (httpx.HTTPError, RazorpayFetchError, ValidationError) as error:
+            logger.warning("razorpay_refund_sync_failed", error_type=type(error).__name__)
+        fetched_ids = {record["settlement_id"] for record in settlement_records}
+        try:
+            await self.sync_adjustments([s for s in all_settlements if s.settlement_id in fetched_ids])
+        except (httpx.HTTPError, RazorpayFetchError, ValueError) as error:
+            logger.warning("razorpay_adjustment_sync_failed", error_type=type(error).__name__)
+
+        await self.session.commit()

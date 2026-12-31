@@ -83,6 +83,19 @@ class ReconciliationRepository:
         batch = await self.get_batch(batch_id)
         return batch if batch is not None and batch.is_locked else None
 
+    async def get_pending_batch_ids(self) -> list[str]:
+        """Distinct batches with an active row awaiting Razorpay settlement data."""
+        result = await self.session.scalars(
+            select(ReconciliationLog.batch_id)
+            .where(
+                ReconciliationLog.match_status == "PENDING_SETTLEMENT_DATA",
+                ReconciliationLog.superseded.is_(False),
+            )
+            .distinct()
+            .order_by(ReconciliationLog.batch_id)
+        )
+        return list(result.all())
+
     async def get_batch_id_for_log(self, log_id: str) -> str | None:
         result = await self.session.execute(select(ReconciliationLog.batch_id).where(ReconciliationLog.id == log_id))
         return result.scalar_one_or_none()
