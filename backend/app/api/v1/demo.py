@@ -4,8 +4,9 @@ import csv
 import io
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -73,7 +74,7 @@ async def reset_demo_dataset(
 
 @router.post("/seed", response_model=ApiResponse[dict], dependencies=[Depends(guard_demo_write)])
 async def seed_demo_dataset(
-    count: int = 60,
+    count: int = Query(default=60, ge=1, le=1000),
     batch_id: str = "default",
     db: AsyncSession = Depends(get_db),
 ):
@@ -501,7 +502,7 @@ async def seed_demo_dataset(
 
 @router.get("/sample-statement")
 async def download_sample_csv(
-    bank: str = "HDFC",
+    bank: Literal["HDFC", "ICICI", "SBI"] = "HDFC",
 ):
     """Generates a downloadable sample bank statement CSV for live testing (HDFC / ICICI / SBI)."""
     output = io.StringIO()

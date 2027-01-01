@@ -124,6 +124,12 @@ class Settings(BaseSettings):
             if not self.RAZORPAY_WEBHOOK_SECRET or self.RAZORPAY_WEBHOOK_SECRET in invalid_placeholders:
                 raise ValueError("Valid RAZORPAY_WEBHOOK_SECRET must be configured for production.")
 
+            if not self.AUDIT_SIGNING_KEY or not self.AUDIT_SIGNING_KEY.strip():
+                raise ValueError("Valid AUDIT_SIGNING_KEY must be configured for production.")
+
+            if not self.METRICS_BEARER_TOKEN or not self.METRICS_BEARER_TOKEN.strip():
+                raise ValueError("Valid METRICS_BEARER_TOKEN must be configured for production.")
+
         self._validate_encryption_key()
         return self
 
