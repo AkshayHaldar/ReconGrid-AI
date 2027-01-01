@@ -49,6 +49,7 @@ function tableHarness() {
       if (name === 'react') return hooks;
       if (name === 'react/jsx-runtime') return require(name);
       if (name === '@tanstack/react-virtual') return { useVirtualizer: () => virtualizer };
+      if (name === '@/lib/formatters') return { formatDate: v => String(v ?? ''), formatINR: v => String(v ?? '') };
       return new Proxy({}, { get: (_, key) => key });
     },
   });
@@ -81,7 +82,30 @@ function tableHarness() {
     for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.fn(); }
   };
   const unmount = () => slots.forEach(slot => slot?.cleanup?.());
-  return { render, rows, mount, advance, unmount, scrolls, indexes, consumed, timers, effects };
+  const renderedRows = () => {
+    const found = [];
+    const visit = node => {
+      if (!node || typeof node !== 'object') return;
+      if (node.props?.r && node.props?.onRowMount) {
+        const savedCursor = cursor;
+        const savedSlots = slots.slice();
+        try {
+          cursor = slots.length;
+          visit(node.type.type(node.props));
+        } finally {
+          slots.length = 0;
+          slots.push(...savedSlots);
+          cursor = savedCursor;
+        }
+        return;
+      }
+      if (node.type === 'tr') found.push(node.props);
+      React.Children.toArray(node.props?.children).forEach(visit);
+    };
+    visit(tree);
+    return found;
+  };
+  return { render, rows, renderedRows, mount, advance, unmount, scrolls, indexes, consumed, timers, effects };
 }
 
 test('delayed mounting consumes a jump once and updates do not scroll again', () => {
@@ -168,4 +192,26 @@ test('unmount cancels the active highlight timer', () => {
   assert.equal(h.timers.size, 1);
   h.unmount();
   assert.equal(h.timers.size, 0);
+});
+
+test('expanded detail has a unique row index and is included in row count', () => {
+  const h = tableHarness();
+  const records = ['a', 'b', 'c'].map(id => ({ id }));
+  h.render({ records, hasMore: false });
+  h.rows()[1].onToggle('b');
+  const tree = h.render();
+  const rows = h.renderedRows();
+
+  assert.deepEqual(rows.map(r => r['aria-rowindex']), [1, 2, 3, 4, 5]);
+  assert.equal(rows.find(r => r.id === 'detail-b')?.['aria-rowindex'], 4);
+  const table = (function find(node) {
+    if (!node || typeof node !== 'object') return null;
+    if (node.type === 'table') return node;
+    for (const child of React.Children.toArray(node.props?.children)) {
+      const hit = find(child);
+      if (hit) return hit;
+    }
+    return null;
+  })(tree);
+  assert.equal(table.props['aria-rowcount'], 5);
 });
