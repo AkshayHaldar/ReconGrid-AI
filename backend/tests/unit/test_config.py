@@ -93,10 +93,76 @@ def test_production_accepts_valid_configuration():
         RAZORPAY_KEY_ID="rzp_live_realprod123",
         RAZORPAY_KEY_SECRET="sec_realprod123",
         RAZORPAY_WEBHOOK_SECRET="whsec_realprod123",
+        CORS_ORIGINS=["https://app.example.com"],
     )
     assert s.ENV == "production"
     assert s.IS_TEST_MODE is False
     assert s.ENABLE_DEMO is False
+
+
+def production_settings(**overrides) -> Settings:
+    return Settings(
+        _env_file=None,
+        ENV="production",
+        IS_TEST_MODE=False,
+        ENABLE_DEMO=False,
+        DATABASE_URL="postgresql+asyncpg://user:pass@host/db",
+        RAZORPAY_KEY_ID="rzp_live_realprod123",
+        RAZORPAY_KEY_SECRET="sec_realprod123",
+        RAZORPAY_WEBHOOK_SECRET="whsec_realprod123",
+        **overrides,
+    )
+
+
+@pytest.mark.parametrize(
+    ("origins", "message"),
+    [
+        ([], "CORS_ORIGINS must list"),
+        (["*"], "must not contain a wildcard"),
+        (["https://*.example.com"], "must not contain a wildcard"),
+        (["http://localhost:3000"], "must not contain a localhost origin"),
+        (["https://LOCALHOST"], "must not contain a localhost origin"),
+        (["http://app.localhost"], "must not contain a localhost origin"),
+        (["http://127.0.0.1:3000"], "must not contain a localhost origin"),
+        (["http://127.0.0.2"], "must not contain a localhost origin"),
+        (["http://[::1]:3000"], "must not contain a localhost origin"),
+        (["http://0.0.0.0:3000"], "must not contain a localhost origin"),
+        (["https://app.example.com", "http://localhost:3000"], "must not contain a localhost origin"),
+        (["app.example.com"], "must look like"),
+        (["https://app.example.com/dashboard"], "must look like"),
+        (["https://["], "must look like"),
+        (["https://app.example.com:abc"], "must look like"),
+        (["https://app.example.com:443"], "must look like"),
+        (["https://user@app.example.com"], "must look like"),
+        (["http://localhost.:3000"], "must not contain a localhost origin"),
+        (["http://127.1:3000"], "must look like"),
+        (["http://2130706433"], "must look like"),
+        (["http://0x7f000001"], "must look like"),
+        (["http://0177.0.0.1"], "must look like"),
+        (["null"], "must look like"),
+        ([""], "must look like"),
+    ],
+)
+def test_production_rejects_unsafe_cors_origins(origins, message):
+    with pytest.raises(ValidationError, match=message):
+        production_settings(CORS_ORIGINS=origins)
+
+
+def test_production_rejects_default_cors_origins(monkeypatch):
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    with pytest.raises(ValidationError, match="must not contain a localhost origin"):
+        production_settings()
+
+
+def test_cors_origins_are_normalized_to_the_browser_form():
+    s = production_settings(
+        CORS_ORIGINS=[" https://App.Example.com/ ", "https://localhost.example.com:8443", "http://[2001:db8::1]:3000"]
+    )
+    assert s.CORS_ORIGINS == [
+        "https://app.example.com",
+        "https://localhost.example.com:8443",
+        "http://[2001:db8::1]:3000",
+    ]
 
 
 @pytest.mark.asyncio

@@ -25,6 +25,7 @@ Object.assign(env, {
   DATABASE_URL: process.env.E2E_DATABASE_URL || `sqlite+aiosqlite:///${sqliteFile}`,
   ENV: "development",
   ENABLE_DEMO: "true",
+  CORS_ORIGINS: JSON.stringify([`http://127.0.0.1:${process.env.E2E_WEB_PORT || "3100"}`]),
   RAZORPAY_KEY_ID: "",
   RAZORPAY_KEY_SECRET: "",
   RAZORPAY_WEBHOOK_SECRET: "e2e-webhook-secret", // test-only value, also used by support/seed.ts

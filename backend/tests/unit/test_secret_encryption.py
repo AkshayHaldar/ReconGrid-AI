@@ -138,6 +138,7 @@ def test_production_invariants_compatible_with_encrypted_secrets():
     s = Settings(
         _env_file=None,
         ENV="production",
+        CORS_ORIGINS=["https://app.example.com"],
         IS_TEST_MODE=False,
         ENABLE_DEMO=False,
         DATABASE_URL="postgresql+asyncpg://user:pass@host/db",

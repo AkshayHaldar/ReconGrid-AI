@@ -183,6 +183,12 @@ All application endpoints are prefixed with `/api/v1` (`/health` and `/metrics` 
 | **Audit Q&A** | `POST /qa/ask`, `GET /qa/history` |
 | **Demo & Ops** | `POST /demo/seed`, `POST /demo/reset`, `GET /demo/sample-statement`, `GET /health`, `GET /metrics` |
 
+**Browser access.** Set `CORS_ORIGINS` to the address the dashboard is opened at, as a JSON list (for example `CORS_ORIGINS=["https://app.example.com"]`).
+
+- Browser requests that change data are answered with `403 ORIGIN_NOT_ALLOWED` unless their `Origin` (or `Referer`) is in that list. This also applies when the dashboard reaches the API through its own `/api/v1` proxy.
+- Razorpay webhooks are checked by signature instead, and tools such as `curl` are not affected.
+- With `ENV=production` the API refuses to start if `CORS_ORIGINS` is empty or contains a wildcard or localhost, and `/docs`, `/redoc` and `/openapi.json` are turned off.
+
 ---
 
 ## Open Source & Contributing

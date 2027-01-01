@@ -11,6 +11,7 @@ from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.database import init_db
 from app.core.logging import logger, setup_logging
+from app.core.origin_guard import OriginGuardMiddleware
 from app.core.security import metrics_access_guard
 from app.core.telemetry import CONTENT_TYPE_LATEST, get_latest_metrics, setup_telemetry
 
@@ -28,22 +29,29 @@ async def lifespan(app: FastAPI):
     logger.info("recongrid_api_shutting_down")
 
 
+# The API schema is only published outside production.
+PUBLISH_DOCS = settings.ENV != "production"
+
 app = FastAPI(
     title="ReconGrid AI API",
     description="Autonomous settlement reconciliation and discrepancy-diagnostic engine for Razorpay merchants",
     version="0.1.0",
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url="/docs" if PUBLISH_DOCS else None,
+    redoc_url="/redoc" if PUBLISH_DOCS else None,
+    openapi_url="/openapi.json" if PUBLISH_DOCS else None,
 )
 
-# CORS Configuration
+# The middleware added last runs first, so CORS answers preflights before the origin check.
+app.add_middleware(OriginGuardMiddleware, allowed_origins=settings.CORS_ORIGINS)
+
+# CORS Configuration: only what the dashboard (frontend/src/lib/api.ts) uses
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
 
