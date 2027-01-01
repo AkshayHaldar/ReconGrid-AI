@@ -88,19 +88,31 @@ async def test_health_is_live_just_inside_the_window(client):
     assert (await health(client))["status"] == "live"
 
 
-async def test_bad_signature_gives_warning_and_is_still_a_400(client):
+async def test_bad_signature_does_not_trigger_warning_and_is_still_a_400(client):
     resp = await post(client, settlement_event(), signature="not-the-real-signature")
     assert resp.status_code == 400
     data = await health(client)
-    assert data["status"] == "warning"
+    assert data["status"] == "idle"
+    assert data["last_rejected_at"] is not None
     assert data["last_rejection_reason"] == "INVALID_SIGNATURE"
-    assert "Signature Verification Failed" in data["message"]
+    assert "invalid-signature" in data["message"].lower()
 
 
-async def test_missing_signature_header_is_recorded_too(client):
+async def test_missing_signature_header_is_recorded_without_warning(client):
     resp = await client.post("/api/v1/webhooks/razorpay", content=settlement_event())
     assert resp.status_code == 400
-    assert (await health(client))["status"] == "warning"
+    data = await health(client)
+    assert data["status"] == "idle"
+    assert data["last_rejection_reason"] == "INVALID_SIGNATURE"
+
+
+async def test_bad_signature_probes_do_not_flip_live_to_warning(client):
+    assert (await post(client, settlement_event())).status_code == 200
+    for i in range(5):
+        assert (await post(client, f"noise {i}".encode(), signature="bad")).status_code == 400
+    data = await health(client)
+    assert data["status"] == "live"
+    assert data["last_rejection_reason"] == "INVALID_SIGNATURE"
 
 
 async def test_malformed_body_with_valid_signature_gives_warning(client):
@@ -120,7 +132,7 @@ async def test_settlement_event_without_entity_is_reported_as_malformed(client):
 
 
 async def test_a_verified_webhook_after_a_rejection_clears_the_warning(client):
-    await add_event("rej_old", status=webhooks.REJECTED_SIGNATURE, age_hours=2)
+    await add_event("rej_old", status=webhooks.REJECTED_MALFORMED, age_hours=2)
     assert (await health(client))["status"] == "warning"
     await add_event("evt_after", age_hours=1)
     assert (await health(client))["status"] == "live"
@@ -220,7 +232,7 @@ async def test_an_oversized_rejected_body_is_never_parsed(client, monkeypatch):
         return real_loads(value, *args, **kwargs)
 
     monkeypatch.setattr(webhooks, "json", SimpleNamespace(loads=spy))
-    body = b'{"event": "settlement.processed", "pad": "' + b"a" * 2_000_000 + b'"}'
+    body = b'{"event": "settlement.processed", "pad": "' + b"a" * (webhooks.MAX_STORED_BODY_CHARS * 4 + 100) + b'"}'
     resp = await post(client, body, signature="bad")
     assert resp.status_code == 400
     assert resp.json()["error"]["message"] == "Invalid webhook signature"
@@ -229,6 +241,13 @@ async def test_an_oversized_rejected_body_is_never_parsed(client, monkeypatch):
     assert len(item["payload"]["raw_body"]) == webhooks.MAX_STORED_BODY_CHARS
     assert item["payload"]["truncated"] is True
     assert item["event_type"] == "unknown"
+
+
+async def test_a_body_over_max_webhook_size_returns_413_without_recording(client):
+    body = b'{"event": "settlement.processed", "pad": "' + b"a" * 2_000_000 + b'"}'
+    resp = await post(client, body, signature="bad")
+    assert resp.status_code == 413
+    assert (await client.get("/api/v1/webhooks/recent")).json()["data"] == []
 
 
 async def test_multibyte_rejected_body_is_cut_on_characters(client):

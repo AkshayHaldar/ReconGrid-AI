@@ -108,6 +108,9 @@ async def record_rejected_delivery(raw_body: bytes, reason: str) -> None:
         logger.exception("webhook_rejection_record_failed", reason=reason)
 
 
+_HTTP_413_STATUS: int = getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413)
+
+
 async def recording_webhook_guard(
     request: Request,
     x_razorpay_signature: str = Header(default="", alias="X-Razorpay-Signature"),
@@ -115,8 +118,11 @@ async def recording_webhook_guard(
     """razorpay_webhook_guard, plus a record of the delivery when the signature is refused."""
     try:
         return await razorpay_webhook_guard(request, x_razorpay_signature)
-    except HTTPException:
-        await record_rejected_delivery(await request.body(), REJECTED_SIGNATURE)
+    except HTTPException as exc:
+        if exc.status_code == _HTTP_413_STATUS:
+            raise
+        raw_body = getattr(request.state, "webhook_raw_body", b"")
+        await record_rejected_delivery(raw_body, REJECTED_SIGNATURE)
         raise
 
 
@@ -312,6 +318,25 @@ async def handle_razorpay_webhook(
     if not isinstance(event_id, str) or len(event_id) > 64 or not isinstance(event_type, str) or len(event_type) > 64:
         await record_rejected_delivery(raw_body, REJECTED_MALFORMED)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid webhook event metadata")
+    created_at = payload.get("created_at")
+    if created_at is not None:
+        if isinstance(created_at, bool) or not isinstance(created_at, (int, float)):
+            await record_rejected_delivery(raw_body, REJECTED_MALFORMED)
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid webhook timestamp")
+        if settings.WEBHOOK_REPLAY_WINDOW_SECONDS > 0:
+            age_seconds = abs(datetime.now(UTC).timestamp() - created_at)
+            if age_seconds > settings.WEBHOOK_REPLAY_WINDOW_SECONDS:
+                logger.warning(
+                    "webhook_replay_rejected",
+                    event_id=event_id,
+                    created_at=created_at,
+                    age_seconds=round(age_seconds, 2),
+                    window_seconds=settings.WEBHOOK_REPLAY_WINDOW_SECONDS,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Webhook timestamp is outside the allowed replay window",
+                )
     stmt = select(ProcessedWebhookEvent).where(ProcessedWebhookEvent.razorpay_event_id == event_id)
     existing = (await db.execute(stmt)).scalar_one_or_none()
     if existing is not None and existing.processing_status == "FAILED":
@@ -426,12 +451,18 @@ async def list_recent_webhook_events(
 
 @router.get("/health", response_model=ApiResponse[WebhookHealth])
 async def webhook_health(db: AsyncSession = Depends(get_db)):
-    """Heartbeat for the header: live, idle, or warning when the newest delivery was refused."""
+    """Heartbeat for the header: live, idle, or warning when an authenticated delivery was malformed."""
     rejected = ProcessedWebhookEvent.processing_status.in_(REJECTED_STATUSES)
     last_verified = await db.scalar(select(func.max(ProcessedWebhookEvent.received_at)).where(~rejected))
     last_rejected = await db.scalar(select(func.max(ProcessedWebhookEvent.received_at)).where(rejected))
+    last_malformed = await db.scalar(
+        select(func.max(ProcessedWebhookEvent.received_at)).where(
+            ProcessedWebhookEvent.processing_status == REJECTED_MALFORMED
+        )
+    )
     last_verified = _as_utc(last_verified) if last_verified else None
     last_rejected = _as_utc(last_rejected) if last_rejected else None
+    last_malformed = _as_utc(last_malformed) if last_malformed else None
     now = datetime.now(UTC)
 
     reason = None
@@ -444,22 +475,34 @@ async def webhook_health(db: AsyncSession = Depends(get_db)):
         )
         reason = "INVALID_SIGNATURE" if reason_status == REJECTED_SIGNATURE else "MALFORMED_PAYLOAD"
 
-    rejection_is_current = (
+    malformed_is_current = (
+        last_malformed is not None
+        and now - last_malformed <= IDLE_AFTER
+        and (last_verified is None or last_malformed > last_verified)
+    )
+    invalid_sig_is_current = (
         last_rejected is not None
+        and reason == "INVALID_SIGNATURE"
         and now - last_rejected <= IDLE_AFTER
         and (last_verified is None or last_rejected > last_verified)
     )
-    if rejection_is_current:
+    if malformed_is_current:
         pulse = "warning"
-        message = (
-            "Webhook Signature Verification Failed. Verify the webhook secret in Settings."
-            if reason == "INVALID_SIGNATURE"
-            else "A webhook was rejected because its payload was malformed."
-        )
+        message = "A webhook was rejected because its payload was malformed."
     elif last_verified is not None and now - last_verified <= IDLE_AFTER:
-        pulse, message = "live", "Verified webhook received in the last 24 hours."
+        pulse = "live"
+        message = (
+            "Verified webhook received in the last 24 hours. Recent invalid-signature requests were ignored."
+            if invalid_sig_is_current
+            else "Verified webhook received in the last 24 hours."
+        )
     else:
-        pulse, message = "idle", "No webhook received in the last 24 hours."
+        pulse = "idle"
+        message = (
+            "No webhook received in the last 24 hours. Recent invalid-signature requests were ignored."
+            if invalid_sig_is_current
+            else "No webhook received in the last 24 hours."
+        )
     return ApiResponse.ok(
         WebhookHealth(
             status=pulse,  # type: ignore[arg-type]

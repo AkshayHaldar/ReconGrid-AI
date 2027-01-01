@@ -95,12 +95,52 @@ def verify_razorpay_signature(raw_body: bytes, signature: str, secret: str) -> b
     return hmac.compare_digest(expected, signature)
 
 
+_HTTP_413_STATUS: int = getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413)
+
+
+async def read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    """Read a request body without buffering more than max_bytes into memory."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_length = int(content_length.strip())
+        except ValueError:
+            declared_length = -1
+        if declared_length > max_bytes:
+            logger.warning(
+                "webhook_payload_too_large",
+                declared_length=declared_length,
+                max_bytes=max_bytes,
+            )
+            raise HTTPException(
+                status_code=_HTTP_413_STATUS,
+                detail="Webhook payload exceeds maximum allowed size",
+            )
+
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(chunks) + len(chunk) > max_bytes:
+            logger.warning(
+                "webhook_payload_too_large",
+                max_bytes=max_bytes,
+            )
+            raise HTTPException(
+                status_code=_HTTP_413_STATUS,
+                detail="Webhook payload exceeds maximum allowed size",
+            )
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
 async def razorpay_webhook_guard(
     request: Request,
     x_razorpay_signature: str = Header(default="", alias="X-Razorpay-Signature"),
 ) -> bytes:
     """FastAPI dependency to guard Razorpay webhook endpoints against forged payloads."""
-    raw_body = await request.body()
+    raw_body = await read_bounded_body(request, settings.WEBHOOK_MAX_BODY_BYTES)
+    request.state.webhook_raw_body = raw_body
     if not x_razorpay_signature or not verify_razorpay_signature(
         raw_body, x_razorpay_signature, resolve_secret(settings.RAZORPAY_WEBHOOK_SECRET)
     ):

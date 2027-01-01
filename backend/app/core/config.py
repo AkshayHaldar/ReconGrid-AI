@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     WEBHOOK_INLINE_RECONCILE: bool = True
     WEBHOOK_STALE_AFTER_SECONDS: int = Field(default=60, ge=0)
     WEBHOOK_WORKER_POLL_SECONDS: float = Field(default=5.0, gt=0)
+    WEBHOOK_MAX_BODY_BYTES: int = Field(default=1_048_576, gt=0)
+    WEBHOOK_REPLAY_WINDOW_SECONDS: int = Field(default=300, ge=0)
 
     # App Config
     ENV: Literal["development", "production", "testing"] = "development"
