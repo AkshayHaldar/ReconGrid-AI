@@ -3,6 +3,11 @@
 import difflib
 import re
 
+try:
+    from Levenshtein import ratio as _levenshtein_ratio
+except ImportError:  # pragma: no cover - python-Levenshtein is a declared dependency
+    _levenshtein_ratio = None
+
 
 def normalize_descriptor(text: str | None) -> str:
     """Normalizes bank narrative or Razorpay descriptor for robust string matching."""
@@ -31,8 +36,9 @@ def compute_string_similarity(str1: str | None, str2: str | None) -> float:
     if norm1 == norm2:
         return 1.0
 
-    matcher = difflib.SequenceMatcher(None, norm1, norm2)
-    return round(matcher.ratio(), 4)
+    if _levenshtein_ratio is not None:
+        return round(_levenshtein_ratio(norm1, norm2), 4)
+    return round(difflib.SequenceMatcher(None, norm1, norm2).ratio(), 4)
 
 
 def is_fuzzy_match(

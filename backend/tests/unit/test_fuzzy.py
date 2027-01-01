@@ -1,6 +1,11 @@
 """Unit tests for fuzzy descriptor matching."""
 
-from app.utils.fuzzy import is_fuzzy_match, normalize_descriptor
+import difflib
+
+import Levenshtein
+
+from app.utils import fuzzy
+from app.utils.fuzzy import compute_string_similarity, is_fuzzy_match, normalize_descriptor
 
 
 def test_normalize_descriptor():
@@ -27,3 +32,30 @@ def test_fuzzy_mismatch():
     matched, score = is_fuzzy_match(str1, str2, threshold=0.90)
     assert matched is False
     assert score < 0.50
+
+
+def test_similarity_uses_levenshtein_ratio():
+    str1 = "RAZORPAY SOFTWARE PRIVATE LIMITED"
+    str2 = "RAZORPAY SOFTWARE PVT LIMITED 94"
+
+    expected = round(Levenshtein.ratio(normalize_descriptor(str1), normalize_descriptor(str2)), 4)
+    assert compute_string_similarity(str1, str2) == expected
+    assert 0.0 < expected < 1.0
+
+
+def test_similarity_falls_back_to_difflib_without_levenshtein(monkeypatch):
+    str1 = "RAZORPAY SOFTWARE PRIVATE LIMITED"
+    str2 = "RAZORPAY SOFTWARE PVT LIMITED 94"
+    monkeypatch.setattr(fuzzy, "_levenshtein_ratio", None)
+
+    expected = round(difflib.SequenceMatcher(None, normalize_descriptor(str1), normalize_descriptor(str2)).ratio(), 4)
+    assert compute_string_similarity(str1, str2) == expected
+
+
+def test_similarity_edges_are_unchanged():
+    assert compute_string_similarity("SAME TEXT", "same  text") == 1.0
+    assert compute_string_similarity("", "ABC") == 0.0
+    assert compute_string_similarity(None, None) == 0.0
+    # Every token is filtered out, so the raw strings are compared instead.
+    assert compute_string_similarity("NEFT", "NEFT") == 1.0
+    assert compute_string_similarity("NEFT", "RTGS") == round(Levenshtein.ratio("NEFT", "RTGS"), 4)
