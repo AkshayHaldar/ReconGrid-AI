@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.security import bank_upload_rate_limit
 from app.repositories.bank_repo import BankRepository
 from app.schemas.bank import BankTransactionResponse, BankUploadResponse
 from app.schemas.common import ApiResponse
@@ -47,7 +48,7 @@ async def validate_statement_upload(file: UploadFile) -> None:
         )
 
 
-@router.post("/upload", response_model=ApiResponse[BankUploadResponse])
+@router.post("/upload", response_model=ApiResponse[BankUploadResponse], dependencies=[Depends(bank_upload_rate_limit)])
 async def upload_bank_statement(
     file: UploadFile = File(...),
     batch_id: str = Form(default="default"),

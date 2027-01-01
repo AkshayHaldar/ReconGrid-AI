@@ -15,7 +15,7 @@ from app.core.config import settings
 from app.core.database import async_session_factory, get_db
 from app.core.locks import lock_batch, lock_ledger_freeze
 from app.core.logging import logger
-from app.core.security import razorpay_webhook_guard
+from app.core.security import razorpay_webhook_guard, razorpay_webhook_rate_limit
 from app.models.razorpay_settlement import RazorpayRefund
 from app.models.webhook_event import ProcessedWebhookEvent
 from app.repositories.adjustment_repo import AdjustmentRepository
@@ -272,7 +272,9 @@ async def reconcile_webhook_event(event_id: str) -> bool:
             return False
 
 
-@router.post("/razorpay", response_model=ApiResponse[WebhookAckResponse])
+@router.post(
+    "/razorpay", response_model=ApiResponse[WebhookAckResponse], dependencies=[Depends(razorpay_webhook_rate_limit)]
+)
 async def handle_razorpay_webhook(
     request: Request,
     background_tasks: BackgroundTasks,

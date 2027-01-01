@@ -70,6 +70,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
                 "details": error_details,
             },
         },
+        headers=exc.headers,
     )
 
 

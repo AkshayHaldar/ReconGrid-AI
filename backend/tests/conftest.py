@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.core.config import settings
 from app.core.database import Base, engine_args, get_db
+from app.core.rate_limit import rate_limiter
 from app.main import app
 
 # Ensure testing feature flags and webhook secrets are initialized for the test suite
@@ -68,6 +69,14 @@ def get_engine_args_for_url(db_url: str) -> dict:
     else:
         args.pop("connect_args", None)
     return args
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter():
+    """Request counts are process-wide; start every test with an empty window."""
+    rate_limiter.reset()
+    yield
+    rate_limiter.reset()
 
 
 @pytest.fixture(autouse=True)

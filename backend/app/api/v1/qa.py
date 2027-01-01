@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.security import qa_ask_rate_limit
 from app.repositories.qa_repo import QaRepository
 from app.schemas.common import ApiResponse
 from app.schemas.qa import QaAskRequest, QaAskResponse, QaHistoryItem
@@ -12,7 +13,7 @@ from app.services.settlement_qa import SettlementQaAgent
 router = APIRouter(prefix="/qa", tags=["Settlement Q&A Agent"])
 
 
-@router.post("/ask", response_model=ApiResponse[QaAskResponse])
+@router.post("/ask", response_model=ApiResponse[QaAskResponse], dependencies=[Depends(qa_ask_rate_limit)])
 async def ask_settlement_question(
     req: QaAskRequest,
     db: AsyncSession = Depends(get_db),
