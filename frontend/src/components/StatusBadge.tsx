@@ -12,6 +12,7 @@ import {
   CheckCheck,
   Split,
   Percent,
+  Clock,
 } from "lucide-react";
 import { DiagnosticType, MatchStatus } from "@/lib/types";
 
@@ -93,6 +94,14 @@ export const StatusBadge: React.FC<StatusBadgeProps> = ({
     bgClass = "bg-orange-950/40 text-orange-300 border-orange-800/60";
     icon = <Split className="w-3.5 h-3.5 mr-1 shrink-0 text-orange-400" />;
     label = "CONFLICT";
+  } else if (status === "PENDING_SETTLEMENT_DATA") {
+    // In-transit rows are waiting on the next gateway settlement batch, not
+    // failing — use the same purple palette as the In-Transit filter tab so
+    // operators don't read them as exceptions.
+    bgClass = "bg-purple-950/40 text-purple-300 border-purple-800/60";
+    icon = <Clock className="w-3.5 h-3.5 mr-1 shrink-0 text-purple-400" />;
+    label = "IN-TRANSIT";
+    humanTier = "Awaiting gateway settlement batch";
   } else {
     bgClass = "bg-rose-950/40 text-rose-300 border-rose-800/60";
     icon = <XCircle className="w-3.5 h-3.5 mr-1 shrink-0 text-rose-400" />;
@@ -142,6 +151,10 @@ export const StatusBadge: React.FC<StatusBadgeProps> = ({
 
               {note ? (
                 <p className="text-[11px] leading-relaxed text-neutral-300 font-sans">{note}</p>
+              ) : status === "PENDING_SETTLEMENT_DATA" ? (
+                <p className="text-[11px] text-neutral-400 italic">
+                  Waiting for the gateway settlement batch. Nothing to action yet.
+                </p>
               ) : (
                 <p className="text-[11px] text-neutral-400 italic">Deterministic engine matched record with 100% confidence.</p>
               )}
