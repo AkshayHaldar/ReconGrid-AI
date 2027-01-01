@@ -93,10 +93,46 @@ def test_production_accepts_valid_configuration():
         RAZORPAY_KEY_ID="rzp_live_realprod123",
         RAZORPAY_KEY_SECRET="sec_realprod123",
         RAZORPAY_WEBHOOK_SECRET="whsec_realprod123",
+        AUDIT_SIGNING_KEY="audit_realprod123",
+        METRICS_BEARER_TOKEN="metrics_realprod123",
     )
     assert s.ENV == "production"
     assert s.IS_TEST_MODE is False
     assert s.ENABLE_DEMO is False
+
+
+def test_production_rejects_missing_audit_signing_key():
+    """Validates that blank AUDIT_SIGNING_KEY is rejected when ENV=production."""
+    with pytest.raises(ValidationError, match="Valid AUDIT_SIGNING_KEY must be configured"):
+        Settings(
+            _env_file=None,
+            ENV="production",
+            IS_TEST_MODE=False,
+            ENABLE_DEMO=False,
+            DATABASE_URL="postgresql+asyncpg://user:pass@host/db",
+            RAZORPAY_KEY_ID="rzp_live_realprod123",
+            RAZORPAY_KEY_SECRET="sec_realprod123",
+            RAZORPAY_WEBHOOK_SECRET="whsec_realprod123",
+            AUDIT_SIGNING_KEY="   ",
+            METRICS_BEARER_TOKEN="metrics_realprod123",
+        )
+
+
+def test_production_rejects_missing_metrics_bearer_token():
+    """Validates that blank METRICS_BEARER_TOKEN is rejected when ENV=production."""
+    with pytest.raises(ValidationError, match="Valid METRICS_BEARER_TOKEN must be configured"):
+        Settings(
+            _env_file=None,
+            ENV="production",
+            IS_TEST_MODE=False,
+            ENABLE_DEMO=False,
+            DATABASE_URL="postgresql+asyncpg://user:pass@host/db",
+            RAZORPAY_KEY_ID="rzp_live_realprod123",
+            RAZORPAY_KEY_SECRET="sec_realprod123",
+            RAZORPAY_WEBHOOK_SECRET="whsec_realprod123",
+            AUDIT_SIGNING_KEY="audit_realprod123",
+            METRICS_BEARER_TOKEN="",
+        )
 
 
 @pytest.mark.asyncio
@@ -159,3 +195,41 @@ async def test_demo_routes_allowed_when_enabled():
     finally:
         settings.ENABLE_DEMO = original_demo
         settings.ENV = original_env
+
+
+@pytest.mark.asyncio
+async def test_demo_routes_validate_count_and_bank():
+    """Validates Issue #215: /demo/seed bounds count and /demo/sample-statement restricts bank."""
+    original_demo = settings.ENABLE_DEMO
+    original_env = settings.ENV
+    try:
+        settings.ENABLE_DEMO = True
+        settings.ENV = "development"
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.post("/api/v1/demo/seed?count=0")).status_code == 422
+            assert (await client.post("/api/v1/demo/seed?count=1001")).status_code == 422
+            assert (await client.get("/api/v1/demo/sample-statement?bank=AXIS")).status_code == 422
+            assert (await client.get("/api/v1/demo/sample-statement?bank=../evil")).status_code == 422
+    finally:
+        settings.ENABLE_DEMO = original_demo
+        settings.ENV = original_env
+
+
+def test_reconciliation_request_schemas_enforce_bounds():
+    """Validates Issue #215: ActionRequest and ConflictResolveRequest reject oversized inputs."""
+    from app.schemas.reconciliation import ActionRequest, ConflictResolveRequest
+
+    assert ActionRequest(note="ok").note == "ok"
+    with pytest.raises(ValidationError):
+        ActionRequest(note="a" * 2001)
+
+    valid_conflict = ConflictResolveRequest(chosen_settlement_id="setl_123", note="resolved")
+    assert valid_conflict.chosen_settlement_id == "setl_123"
+    with pytest.raises(ValidationError):
+        ConflictResolveRequest(chosen_settlement_id="")
+    with pytest.raises(ValidationError):
+        ConflictResolveRequest(chosen_settlement_id="s" * 129)
+    with pytest.raises(ValidationError):
+        ConflictResolveRequest(chosen_settlement_id="setl_123", note="n" * 2001)

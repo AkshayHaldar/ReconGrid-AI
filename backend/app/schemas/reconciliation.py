@@ -138,7 +138,7 @@ class ReconciliationRecordListResponse(BaseModel):
 
 
 class ActionRequest(BaseModel):
-    note: str | None = None
+    note: str | None = Field(default=None, max_length=2000)
 
 
 class BatchApproveRequest(BaseModel):
@@ -196,8 +196,8 @@ class BatchLockStatus(BaseModel):
 
 
 class ConflictResolveRequest(BaseModel):
-    chosen_settlement_id: str
-    note: str | None = None
+    chosen_settlement_id: str = Field(..., min_length=1, max_length=128)
+    note: str | None = Field(default=None, max_length=2000)
 
 
 class ScorecardExceptionItem(BaseModel):

@@ -86,6 +86,36 @@ async def test_settlement_repository_crud(db_session: AsyncSession):
     assert created2 is False
     assert updated_setl.status == "settled"
 
+    # Non-allowlisted fields are ignored on both insert and update
+    original_id = updated_setl.id
+    guarded_setl, created_guarded = await repo.upsert_settlement(
+        {
+            **setl_data,
+            "id": "injected_id_override",
+            "unexpected_attr": "should_not_be_set",
+        }
+    )
+    assert created_guarded is False
+    assert guarded_setl.id == original_id
+    assert not hasattr(guarded_setl, "unexpected_attr")
+
+    new_guarded, created_new_guarded = await repo.upsert_settlement(
+        {
+            "settlement_id": "setl_repo_test_002",
+            "amount": Decimal("100.00"),
+            "gross_amount": Decimal("100.00"),
+            "fees": Decimal("0.00"),
+            "tax": Decimal("0.00"),
+            "status": "processed",
+            "settlement_created_at": dt,
+            "id": "injected_insert_id",
+            "unexpected_attr": "should_not_be_set",
+        }
+    )
+    assert created_new_guarded is True
+    assert new_guarded.id != "injected_insert_id"
+    assert not hasattr(new_guarded, "unexpected_attr")
+
     # Lookup by settlement_id & db_id
     found_by_setl_id = await repo.get_by_settlement_id("setl_repo_test_001")
     assert found_by_setl_id is not None

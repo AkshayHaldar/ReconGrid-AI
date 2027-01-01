@@ -55,20 +55,33 @@ class SettlementRepository:
         because a signed-off batch shows it.
         """
         await lock_ledger_freeze(self.session)
-        existing = await self.get_by_settlement_id(setl_data["settlement_id"])
+        valid_fields = {
+            "settlement_id",
+            "amount",
+            "gross_amount",
+            "fees",
+            "tax",
+            "utr",
+            "status",
+            "settlement_created_at",
+            "raw_payload",
+            "is_test_mode",
+        }
+        filtered_data = {k: v for k, v in setl_data.items() if k in valid_fields}
+        existing = await self.get_by_settlement_id(filtered_data["settlement_id"])
         if existing:
             if await self.session.scalar(
                 self.frozen_settlement_ids().where(ReconciliationLog.rzp_settlement_id == existing.id).limit(1)
             ):
                 logger.warning("settlement_update_skipped_batch_locked", settlement_id=existing.settlement_id)
                 return existing, None
-            # Update fields if necessary
-            for k, v in setl_data.items():
+            # Update only allowlisted fields
+            for k, v in filtered_data.items():
                 setattr(existing, k, v)
             await self.session.flush()
             return existing, False
 
-        new_setl = RazorpaySettlement(**setl_data)
+        new_setl = RazorpaySettlement(**filtered_data)
         self.session.add(new_setl)
         await self.session.flush()
         return new_setl, True
