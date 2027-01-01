@@ -32,7 +32,7 @@ export default defineConfig({
       name: "api",
       command: "node e2e/support/start-api.mjs",
       url: `http://127.0.0.1:${API_PORT}/health`,
-      env: { E2E_API_PORT: String(API_PORT) },
+      env: { E2E_API_PORT: String(API_PORT), E2E_WEB_PORT: String(WEB_PORT) },
       reuseExistingServer: false,
       timeout: 120_000,
     },

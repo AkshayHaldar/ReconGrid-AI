@@ -2,13 +2,40 @@
 
 import base64
 import binascii
+import ipaddress
 from decimal import Decimal
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.secret_format import sealed_blob
+
+
+def _is_local_host(host: str) -> bool:
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_unspecified
+
+
+def _check_production_origin(origin: str) -> None:
+    """Raises ValueError unless origin is a public browser origin such as https://app.example.com."""
+    if "*" in origin:
+        raise ValueError("CORS_ORIGINS must not contain a wildcard in production environments.")
+    try:
+        parts = urlsplit(origin)
+        host = parts.hostname or ""
+    except ValueError:
+        host = ""
+    if not host or parts.scheme not in ("http", "https") or origin != f"{parts.scheme}://{parts.netloc}":
+        raise ValueError(f"CORS_ORIGINS entry {origin!r} must look like https://app.example.com, without a path.")
+    if _is_local_host(host):
+        raise ValueError(f"CORS_ORIGINS must not contain a localhost origin ({origin}) in production environments.")
 
 
 class Settings(BaseSettings):
@@ -44,9 +71,12 @@ class Settings(BaseSettings):
     # App Config
     ENV: Literal["development", "production", "testing"] = "development"
     DEBUG_ERRORS: bool = False
+    # Browser origins that may call the API and change data. Production must set its own.
     CORS_ORIGINS: list[str] = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "http://localhost:3001",  # Next.js falls back to 3001 when 3000 is taken
+        "http://127.0.0.1:3001",
         "http://localhost:8000",
         "http://127.0.0.1:8000",
     ]
@@ -86,6 +116,12 @@ class Settings(BaseSettings):
         "localhost",
     ]
 
+    @field_validator("CORS_ORIGINS")
+    @classmethod
+    def normalize_cors_origins(cls, origins: list[str]) -> list[str]:
+        """Matches the form browsers send, so "https://App.example.com/" still works."""
+        return [origin.strip().rstrip("/").lower() for origin in origins]
+
     @model_validator(mode="after")
     def validate_production_invariants(self) -> "Settings":
         """Enforces Issue 06 & Issue 08 acceptance criteria for production environments."""
@@ -123,6 +159,11 @@ class Settings(BaseSettings):
 
             if not self.RAZORPAY_WEBHOOK_SECRET or self.RAZORPAY_WEBHOOK_SECRET in invalid_placeholders:
                 raise ValueError("Valid RAZORPAY_WEBHOOK_SECRET must be configured for production.")
+
+            if not self.CORS_ORIGINS:
+                raise ValueError("CORS_ORIGINS must list the dashboard's origin in production environments.")
+            for origin in self.CORS_ORIGINS:
+                _check_production_origin(origin)
 
         self._validate_encryption_key()
         return self
