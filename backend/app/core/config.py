@@ -3,6 +3,7 @@
 import base64
 import binascii
 import ipaddress
+import re
 from decimal import Decimal
 from typing import Literal
 from urllib.parse import urlsplit
@@ -32,7 +33,10 @@ def _check_production_origin(origin: str) -> None:
     try:
         parts = urlsplit(origin)
         scheme, host, port = parts.scheme, parts.hostname or "", parts.port
-    except ValueError:  # bad port or unclosed IPv6 bracket
+        # Browsers read a host ending in a number as IPv4 and send it in full: 127.1 becomes 127.0.0.1.
+        if re.search(r"(^|\.)([0-9]+|0x[0-9a-f]*)\.?$", host):
+            ipaddress.IPv4Address(host)
+    except ValueError:  # bad port, unclosed IPv6 bracket or shortened IPv4 address
         scheme, host, port = "", "", None
     browser_form = f"{scheme}://[{host}]" if ":" in host else f"{scheme}://{host}"
     if port is not None and port != {"http": 80, "https": 443}.get(scheme):
