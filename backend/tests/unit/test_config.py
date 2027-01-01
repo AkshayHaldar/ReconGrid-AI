@@ -131,6 +131,10 @@ def production_settings(**overrides) -> Settings:
         (["app.example.com"], "must look like"),
         (["https://app.example.com/dashboard"], "must look like"),
         (["https://["], "must look like"),
+        (["https://app.example.com:abc"], "must look like"),
+        (["https://app.example.com:443"], "must look like"),
+        (["https://user@app.example.com"], "must look like"),
+        (["http://localhost.:3000"], "must not contain a localhost origin"),
         (["null"], "must look like"),
         ([""], "must look like"),
     ],
@@ -147,8 +151,14 @@ def test_production_rejects_default_cors_origins(monkeypatch):
 
 
 def test_cors_origins_are_normalized_to_the_browser_form():
-    s = production_settings(CORS_ORIGINS=[" https://App.Example.com/ ", "https://localhost.example.com:8443"])
-    assert s.CORS_ORIGINS == ["https://app.example.com", "https://localhost.example.com:8443"]
+    s = production_settings(
+        CORS_ORIGINS=[" https://App.Example.com/ ", "https://localhost.example.com:8443", "http://[2001:db8::1]:3000"]
+    )
+    assert s.CORS_ORIGINS == [
+        "https://app.example.com",
+        "https://localhost.example.com:8443",
+        "http://[2001:db8::1]:3000",
+    ]
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ from app.core.secret_format import sealed_blob
 
 
 def _is_local_host(host: str) -> bool:
+    host = host.rstrip(".")
     if host == "localhost" or host.endswith(".localhost"):
         return True
     try:
@@ -27,13 +28,17 @@ def _check_production_origin(origin: str) -> None:
     """Raises ValueError unless origin is a public browser origin such as https://app.example.com."""
     if "*" in origin:
         raise ValueError("CORS_ORIGINS must not contain a wildcard in production environments.")
+    # Rebuild the origin as a browser sends it: no path, no user name, no default port. Anything else never matches.
     try:
         parts = urlsplit(origin)
-        host = parts.hostname or ""
-    except ValueError:
-        host = ""
-    if not host or parts.scheme not in ("http", "https") or origin != f"{parts.scheme}://{parts.netloc}":
-        raise ValueError(f"CORS_ORIGINS entry {origin!r} must look like https://app.example.com, without a path.")
+        scheme, host, port = parts.scheme, parts.hostname or "", parts.port
+    except ValueError:  # bad port or unclosed IPv6 bracket
+        scheme, host, port = "", "", None
+    browser_form = f"{scheme}://[{host}]" if ":" in host else f"{scheme}://{host}"
+    if port is not None and port != {"http": 80, "https": 443}.get(scheme):
+        browser_form += f":{port}"
+    if not host or scheme not in ("http", "https") or origin != browser_form:
+        raise ValueError(f"CORS_ORIGINS entry {origin!r} must look like https://app.example.com or https://host:8443.")
     if _is_local_host(host):
         raise ValueError(f"CORS_ORIGINS must not contain a localhost origin ({origin}) in production environments.")
 
