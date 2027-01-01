@@ -6,6 +6,12 @@ _A brief description of what this PR changes and why._
 
 Closes #<!-- issue number -->
 
+## Featuring Program / Organization
+
+- [ ] SWoC27
+- [ ] woc-27
+- [ ] Independent / Other
+
 ## Type of change
 
 - [ ] Bug fix
@@ -16,6 +22,7 @@ Closes #<!-- issue number -->
 
 ## Checklist
 
+- [ ] I asked to work on the issue (mentioning my program/organization) and was assigned before opening this PR
 - [ ] All existing tests pass (`pytest` for backend, `npm run build` for frontend)
 - [ ] New code is covered by tests where applicable
 - [ ] `ruff check .` passes (backend)

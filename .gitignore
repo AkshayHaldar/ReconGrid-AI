@@ -222,3 +222,8 @@ cloudflared*
 AccountStatement_*.pdf
 AccountStatement_*.csv
 *statement*private*.csv
+
+# =========================
+#  Local Backlog / Audit Notes
+# =========================
+issue.md

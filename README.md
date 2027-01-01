@@ -8,6 +8,8 @@
 [![Alembic](https://img.shields.io/badge/Alembic-Migrations-red.svg)](https://alembic.sqlalchemy.org)
 [![Backend CI](https://github.com/AkshayHaldar/ReconGrid-AI/actions/workflows/backend-ci.yml/badge.svg)](https://github.com/AkshayHaldar/ReconGrid-AI/actions/workflows/backend-ci.yml)
 [![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-green.svg)](./CONTRIBUTING.md)
+[![SWoC27](https://img.shields.io/badge/Featured-SWoC27-orange.svg)](./CONTRIBUTING.md)
+[![woc-27](https://img.shields.io/badge/Featured-woc--27-purple.svg)](./CONTRIBUTING.md)
 
 An open-source settlement reconciliation and discrepancy diagnostic engine with an audited Q&A agent for Razorpay merchants and finance teams.
 
@@ -35,7 +37,7 @@ Instead, your bank statement shows a credit of **₹9,664.00**:
 Now multiply that by 5,000 transactions a month. Add in:
 * **Batched payouts:** Razorpay combines 40 customer payments into one single lump-sum bank deposit.
 * **Mid-cycle refunds:** A ₹1,500 customer refund is deducted from tomorrow's settlement batch.
-* **Messy bank exports:** HDFC, SBI, ICICI, and Axis export CSVs and PDFs with non-standard columns, encrypted passwords, and UTRs (Unique Transaction References) buried inside 80-character narration text.
+* **Messy bank exports:** HDFC, SBI, ICICI, Axis, Kotak, PNB, Bank of Baroda, Federal, and Canara Bank statements include non-standard CSV/PDF layouts, encrypted passwords, and UTRs (Unique Transaction References) buried inside 80-character narration text.
 
 Chartered Accountants (CAs) and finance leads spend 20 to 40 hours every month manually cross-referencing Excel sheets with `VLOOKUP` to find out where missing rupees went.
 
@@ -75,7 +77,7 @@ ReconGrid AI was built specifically to address the mandate of Track 04:
 |---|---|---|
 | **50+ Record Batch Processing** | Deterministic multi-tier matcher with indexed UTR lookup and batched DB persistence. | `python backend/scripts/benchmark_throughput.py`<br>Processes 50 rows in **0.035s** (~1,424 rows/s); 1,000 rows in **0.97s**. |
 | **Tiered Match Rates** | Clear classification into Tier 1 (exact UTR), Tier 1.5 (normalized UTR), Tier 2 (fuzzy narration), Tier 0 (date window fallback), and Tier 3 (fee/tax delta diagnostics). | `GET /api/v1/reconciliation/{batch_id}/scorecard`<br>Reports exact per-tier counts rather than an opaque single percentage. |
-| **Honest Anomaly Reporting** | Zero-silent-drop policy. Unmatched transactions remain unresolved with specific diagnostic reason codes (`UNRESOLVED`, `FEE_DEDUCTION`, `REFUND_ADJUSTED`, `TDS_194O_DEDUCTION`, `PENDING_SETTLEMENT`). | `python backend/scripts/generate_scorecard_report.py`<br>Outputs the complete unedited exception ledger. |
+| **Honest Anomaly Reporting** | Zero-silent-drop policy. Unmatched transactions remain unresolved with specific diagnostic reason codes (`UNRESOLVED`, `FEE_DEDUCTION`, `REFUND_ADJUSTED`, `DISPUTE_HOLDBACK`, `ADJUSTMENT_DEDUCTION`, `TDS_194O_DEDUCTION`, `PENDING_SETTLEMENT`). | `python backend/scripts/generate_scorecard_report.py`<br>Outputs the complete unedited exception ledger. |
 | **Closed-Loop Controller** | Move beyond read-only views: CA can approve suggested matches, reject false positives, and resolve multi-row conflicts with automated competitor displacement. | `POST /api/v1/reconciliation/records/{id}/approve`<br>`POST /api/v1/reconciliation/records/{id}/resolve-conflict` |
 | **Zero-Float Conservation** | End-to-end Python `Decimal(18, 2)` arithmetic with schema-level rejection of IEEE 754 floats. Mathematical row conservation guaranteed: $\sum(\text{all tiers} + \text{conflicts} + \text{exceptions} + \text{pending}) = \text{total ingested}$. | `pytest backend/tests/unit/test_schema_float_rejection.py` |
 
@@ -152,10 +154,10 @@ Users can ask questions like:
 
 - **Backend:** Python 3.11+, FastAPI, Pydantic v2, SQLAlchemy 2.0 (async), Alembic (migrations)
 - **Database:** SQLite with `aiosqlite` (local dev/testing) / PostgreSQL 15 with `asyncpg` (production & Docker)
-- **Frontend:** Next.js 14 (App Router), TypeScript, Tailwind CSS, Lucide icons
+- **Frontend:** Next.js 14 (App Router), TypeScript, Tailwind CSS, TanStack Virtual, Lucide icons
 - **Cache & Services:** Redis 7, Docker & Docker Compose
-- **Payment Gateway:** Razorpay REST API (settlements, payments, refunds, HMAC-SHA256 webhooks)
-- **AI / LLM:** NVIDIA NIM (LLaMA 3.3 70B) for read-only explanations with strict regex guardrail
+- **Payment Gateway:** Razorpay REST API (settlements, refunds, adjustments, `payment.dispute.*` & HMAC-SHA256 webhooks)
+- **AI / LLM & OCR:** NVIDIA NIM, OpenAI, Anthropic, or offline Ollama / vLLM for guardrailed Q&A; Gemini, OpenAI Vision, or OCR.space for scanned PDF statements
 
 ---
 
@@ -165,7 +167,7 @@ You do **not** need live Razorpay credentials or bank files to test ReconGrid. T
 
 ### Prerequisites
 - **Python:** 3.11 or newer
-- **Node.js:** 18 or newer
+- **Node.js:** 20 or newer
 - **Git**
 - *(Optional)* Docker & Docker Compose if you want PostgreSQL + Redis locally
 
@@ -299,7 +301,15 @@ ruff check .
 ruff format --check .
 
 # Static type checking
-mypy app
+mypy .
+```
+
+Frontend unit & Playwright E2E tests (from `frontend/`):
+
+```bash
+cd frontend
+npm test              # frontend unit tests
+npm run test:e2e      # full-stack Playwright E2E suite (auto-starts backend & frontend)
 ```
 
 ### Generating Test Coverage Locally
@@ -401,8 +411,6 @@ Application API routes are under `/api/v1`; `/health` and `/metrics` are root-le
 | `GET` | `/reconciliation/{batch_id}/audit-certificate` | Download batch JSON audit certificate |
 | `POST` | `/qa/ask` | Ask question to the Settlement Q&A Agent |
 | `GET` | `/qa/history` | View append-only Q&A audit log |
-| `POST` | `/demo/seed` | Seed test batch |
-| `POST` | `/demo/reset` | Clear test records |
 | `GET` | `/health` | Root-level service health check |
 | `GET` | `/metrics` | Root-level Prometheus metrics; open by default unless `METRICS_BEARER_TOKEN` is set, then accessible with the bearer token or from an internal IP |
 
@@ -412,15 +420,17 @@ Application API routes are under `/api/v1`; `/health` and `/metrics` are root-le
 
 We are opening this project up to the community to make it the standard open-source reconciliation engine for businesses, developers, and finance teams.
 
-If you want to contribute, please check [CONTRIBUTING.md](./CONTRIBUTING.md).
+ReconGrid AI is currently featured in **SWoC27** (Social Winter of Code 2027) and **woc-27** (Winter of Code 2027). Before starting work on any issue, please **comment on the issue first and wait for a maintainer to assign it to you**, and make sure to **mention which featuring program/organization (`SWoC27`, `woc-27`, or `Independent`) you are contributing under**.
+
+For full setup, testing, and assignment guidelines, please check [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ### Roadmap & Ideas to Work On
 
-- **Bank Statement Parsers:** Add parser dialects for more Indian and international banks (Kotak, Punjab National Bank, Bank of Baroda, Federal Bank, Canara Bank).
-- **Payment Gateway Adapters:** Add modular connectors for Stripe, Cashfree, PayU, and Pine Labs following the `RazorpayClient` pattern.
-- **Accounting ERP Exports:** Direct export to Tally Prime XML, Zoho Books, or QuickBooks.
-- **Local LLM Support:** Add Ollama or vLLM backends for running the Q&A Agent entirely offline.
-- **Frontend Enhancements:** Add keyboard shortcuts (`A` to approve, `D` to deny), custom date filters, and dark mode toggles.
+- **Bank Statement Parsers:** Add parser dialects for more Indian and international banks (e.g., IndusInd Bank, Yes Bank, and international statement formats — HDFC, ICICI, SBI, Axis, Kotak, PNB, Bank of Baroda, Federal, and Canara Bank are already supported).
+- **Payment Gateway Adapters:** Add modular connectors for Stripe, Cashfree, PayU, and Pine Labs using a shared `GatewayAdapter` interface alongside `RazorpayClient`.
+- **Accounting ERP Exports:** Add exports for Zoho Books or QuickBooks (Tally Prime XML and styled `.xlsx` workbooks are already built in).
+- **Authentication & Security:** Add role-based access control (CA / Auditor / Admin), actor attribution on approvals, and API rate limiting.
+- **Frontend Enhancements:** Add keyboard shortcuts (`A` to approve, `D` to deny, `J`/`K` to navigate) and a dark/light theme toggle.
 
 ### Core Development Rules
 
@@ -443,19 +453,23 @@ ReconGrid-AI/
 │   │   ├── api/v1/         # Route handlers (bank, razorpay, reconciliation, qa, webhooks)
 │   │   ├── core/           # Config, database engine, security (HMAC), logging
 │   │   ├── models/         # SQLAlchemy async models
+│   │   ├── repositories/   # Async DB repositories (bank, settlement, adjustment, reconciliation, qa)
 │   │   ├── schemas/        # Pydantic v2 validation models
-│   │   ├── services/       # Ingestion, matching engine, diagnostics, Q&A agent
-│   │   └── utils/          # Decimal money helpers, CSV streaming, fuzzy string logic
+│   │   ├── services/       # Ingestion, matching engine, diagnostics, exports, Q&A agent
+│   │   ├── utils/          # Decimal money helpers, CSV/PDF parsers, fuzzy string logic
+│   │   └── worker.py       # Outbox webhook recovery worker
 │   ├── scripts/            # Benchmarks, synthetic data seeder, scorecard CLI
 │   ├── tests/              # Unit, integration, and messy fixture test suites
 │   ├── alembic.ini         # Alembic migration configuration
 │   ├── Dockerfile          # Backend container image definition
 │   └── requirements.txt    # Production & dev dependencies
 ├── frontend/
+│   ├── e2e/                # Playwright end-to-end test suite
 │   ├── src/
 │   │   ├── app/            # Next.js App Router (dashboard page and layout)
 │   │   ├── components/     # Table, drawers, summary cards, Q&A slide-out
 │   │   └── lib/            # Typed API client, currency formatters
+│   ├── tests/              # Frontend Node unit tests
 │   └── Dockerfile          # Frontend container image definition
 ├── docs/                   # Deep dives on architecture, system design, Razorpay setup
 ├── sample_data/            # Sample statement fixtures (HDFC, ICICI, SBI)

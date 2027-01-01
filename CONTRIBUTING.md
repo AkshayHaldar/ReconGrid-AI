@@ -6,17 +6,39 @@ Thank you for your interest in contributing! This guide covers everything you ne
 
 ## Table of Contents
 
-1. [Prerequisites](#prerequisites)
-2. [Local Development Setup](#local-development-setup)
-3. [Running the Test Suite](#running-the-test-suite)
-4. [Linting and Type Checking](#linting-and-type-checking)
-5. [Branch and Commit Conventions](#branch-and-commit-conventions)
-6. [Pull Request Requirements](#pull-request-requirements)
-7. [Extension Points](#extension-points)
+1. [Open-Source Programs & Issue Assignment (`SWoC27` & `woc-27`)](#open-source-programs--issue-assignment-swoc27--woc-27)
+2. [Prerequisites](#prerequisites)
+3. [Local Development Setup](#local-development-setup)
+4. [Running the Test Suite](#running-the-test-suite)
+5. [Linting and Type Checking](#linting-and-type-checking)
+6. [Branch and Commit Conventions](#branch-and-commit-conventions)
+7. [Pull Request Requirements](#pull-request-requirements)
+8. [Extension Points](#extension-points)
    - [Adding Support for a New Bank (CSV / PDF)](#adding-support-for-a-new-bank-csv--pdf)
    - [Adding a New Payment Gateway Adapter](#adding-a-new-payment-gateway-adapter)
-8. [Working with Fixtures](#working-with-fixtures)
-9. [Database Migrations](#database-migrations)
+9. [Working with Fixtures](#working-with-fixtures)
+10. [Database Migrations](#database-migrations)
+
+---
+
+## Open-Source Programs & Issue Assignment (`SWoC27` & `woc-27`)
+
+ReconGrid AI is currently featured in **SWoC27** (Social Winter of Code 2027) and **woc-27** (Winter of Code 2027). Welcome to all participants!
+
+To keep contributions fair and avoid duplicate work, **please follow these rules before writing any code**:
+
+1. **Ask Before You Work (Mandatory Assignment):**
+   - **Always comment on the issue and wait for a maintainer to assign it to you** before starting work or opening a pull request.
+   - Pull requests submitted for unassigned issues—or by someone other than the assigned contributor—may be closed without review.
+2. **State Your Featuring Program / Organization:**
+   - When commenting to request an issue, **explicitly mention which program/organization you are contributing through** (for example, **`SWoC27`** or **`woc-27`**, or **`Independent`** if you are not part of either program).
+   - This helps maintainers apply the right program labels (`SWoC27` / `woc-27`) and difficulty tags so your contributions are tracked properly.
+3. **Share a Brief Approach:**
+   - Include a short 2–3 line summary of how you plan to solve the issue when asking for assignment.
+   - If you are stuck or unable to continue after being assigned, leave a comment so the issue can be unassigned for another contributor.
+
+> **Example assignment request:**
+> *"Hi! I'd like to work on this issue under **SWoC27** (or **woc-27**). Here is my brief approach: [1–2 sentences]. Could you please assign it to me?"*
 
 ---
 
@@ -133,6 +155,7 @@ pytest --cov=app --cov-report=term-missing
 
 ```bash
 cd frontend
+npm test        # runs frontend unit tests
 npm run build   # verifies production build compiles without error
 ```
 
@@ -232,7 +255,8 @@ Common types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`.
 
 Before opening a PR:
 
-- [ ] All existing tests pass (`pytest` for backend, `npm run build` for frontend).
+- [ ] You asked to work on the issue first (stating your program: `SWoC27`, `woc-27`, or `Independent`) and were officially assigned by a maintainer.
+- [ ] All existing tests pass (`pytest` for backend, `npm test` and `npm run build` for frontend).
 - [ ] New code is covered by tests where applicable.
 - [ ] Linting passes (`ruff check .` / `npm run lint`).
 - [ ] Type checks pass (`mypy .` / `npx tsc --noEmit`).
@@ -247,13 +271,13 @@ Before opening a PR:
 
 Bank-specific statement parsing logic lives in `backend/app/utils/csv_parser.py` and `backend/app/utils/pdf_parser.py`, coordinated by `backend/app/services/ingestion.py`.
 
-To add support for a new bank (e.g., Kotak, PNB, Bank of Baroda):
+To add support for a new bank (e.g., IndusInd Bank, Yes Bank, or international banks):
 
 1. **Add bank dialect & column mappings:**
    - In `backend/app/utils/csv_parser.py`, add column headers and preamble-skipping rules for your bank.
    - Ensure transaction direction (`CREDIT` vs `DEBIT`), date format parsing, and UTR extraction regex handle the bank's narration format.
 2. **Add sample statement fixtures:**
-   - Place a small, anonymized statement in `sample_data/` (e.g., `sample_data/kotak_sample.csv`).
+   - Place a small, anonymized statement in `sample_data/` (e.g., `sample_data/indusind_sample.csv`).
    - Ensure all amounts, names, and account numbers are synthetic.
 3. **Write tests:**
    - Add unit tests in `backend/tests/unit/test_csv_parser.py` or integration tests in `backend/tests/integration/test_messy_fixtures_e2e.py` verifying clean extraction of `BankTransaction` records.
