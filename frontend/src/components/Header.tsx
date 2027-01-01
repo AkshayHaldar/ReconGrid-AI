@@ -17,7 +17,12 @@ import {
   Keyboard,
   Lock,
   ShieldCheck,
+  Sun,
+  Moon,
 } from "lucide-react";
+
+const THEME_STORAGE_KEY = "recongrid-theme";
+type Theme = "dark" | "light";
 
 interface HeaderProps {
   selectedBank: string;
@@ -59,7 +64,32 @@ export const Header: React.FC<HeaderProps> = ({
   const [health, setHealth] = useState<GatewayHealth | null>(null);
   const [healthFailed, setHealthFailed] = useState(false);
   const [pulseOpen, setPulseOpen] = useState(false);
+  const [theme, setTheme] = useState<Theme>("dark");
   const latestPoll = useRef(0);
+
+  // Read the theme after mount so the server and first client render match.
+  useEffect(() => {
+    let stored: string | null = null;
+    try {
+      stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    } catch {
+      stored = null;
+    }
+    const applied = document.documentElement.getAttribute("data-theme");
+    const next: Theme = stored === "light" || stored === "dark" ? stored : applied === "light" ? "light" : "dark";
+    setTheme(next);
+  }, []);
+
+  const toggleTheme = () => {
+    const next: Theme = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    document.documentElement.setAttribute("data-theme", next);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // Storage can be unavailable (private mode); the theme still changes for this page.
+    }
+  };
 
   // Heartbeat: ask the backend for webhook health now and every 30 seconds.
   useEffect(() => {
@@ -180,6 +210,19 @@ export const Header: React.FC<HeaderProps> = ({
 
             {/* Action Buttons: quiet helpers first, the main action (Upload) last */}
             <div className="flex flex-wrap xl:flex-nowrap items-center gap-1.5 w-full sm:w-auto min-w-0 sm:ml-auto xl:ml-0">
+              {/* Dark / Light theme toggle */}
+              <button
+                type="button"
+                onClick={toggleTheme}
+                data-testid="theme-toggle"
+                className="p-1.5 bg-[#111318] hover:bg-[#161922] border border-[#1e222d] hover:border-neutral-700 text-neutral-400 hover:text-neutral-200 rounded-md transition cursor-pointer"
+                title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+                aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+                aria-pressed={theme === "light"}
+              >
+                {theme === "dark" ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              </button>
+
               {/* Keyboard Shortcuts Trigger */}
               <button
                 onClick={() => setShowShortcuts(true)}

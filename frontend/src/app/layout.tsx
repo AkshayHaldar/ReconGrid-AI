@@ -29,9 +29,14 @@ export default function RootLayout({
 }: {
   children: React.ReactNode;
 }) {
+  const themeScript = `(function(){try{var t=localStorage.getItem("recongrid-theme");if(t==="light"||t==="dark"){document.documentElement.setAttribute("data-theme",t);}}catch(e){}})();`;
+
   return (
-    <html lang="en" className="dark scroll-smooth">
-      <body className="bg-[#090a0f] text-neutral-100 min-h-screen antialiased selection:bg-neutral-800 selection:text-white font-sans">
+    <html lang="en" className="scroll-smooth" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeScript }} />
+      </head>
+      <body className="bg-[var(--background)] text-[var(--foreground)] min-h-screen antialiased selection:bg-neutral-800 selection:text-white font-sans">
         {children}
       </body>
     </html>
