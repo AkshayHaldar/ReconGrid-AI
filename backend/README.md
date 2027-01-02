@@ -133,7 +133,7 @@ In a second terminal (same virtual environment and `.env`):
 python -m app.worker
 ```
 
-It reconciles webhook events that are still `QUEUED`; see [Webhook acknowledgement and background work](#webhook-acknowledgement-and-background-work). Stop it with Ctrl+C or SIGTERM; an event in progress finishes first.
+It reconciles webhook events that are still `QUEUED` and periodically syncs Razorpay settlements to retry pending rows and expire old ones; see [Webhook acknowledgement and background work](#webhook-acknowledgement-and-background-work). Stop it with Ctrl+C or SIGTERM; work in progress finishes first.
 
 ---
 
@@ -253,8 +253,12 @@ The `QUEUED` row is the outbox entry: it is committed before the provider gets H
 | `WEBHOOK_INLINE_RECONCILE` | `true` | `true`: the API still reconciles right after acknowledging (FastAPI background task) and the worker only takes events still `QUEUED` after `WEBHOOK_STALE_AFTER_SECONDS`. `false`: the API only enqueues and the worker reconciles every event on its next poll. `docker-compose.yml` sets `false`. |
 | `WEBHOOK_STALE_AFTER_SECONDS` | `60` | How long, measured from the row's `updated_at`, a `QUEUED` event belongs to the in-process task before the worker recovers it. Ignored when inline reconcile is off. |
 | `WEBHOOK_WORKER_POLL_SECONDS` | `5` | Sleep between polls when the outbox is empty. |
+| `PENDING_SETTLEMENT_SYNC_ENABLED` | `true` | Enables the worker's scheduled Razorpay settlement sync and pending-row expiration check. |
+| `PENDING_SETTLEMENT_SYNC_INTERVAL_SECONDS` | `300` | Seconds between scheduled settlement syncs. The first sync runs when the worker starts. |
 
 Without a running worker, inline reconcile still works as before, but an event left `QUEUED` by a crash waits until a worker starts. `FAILED` events are not retried by the worker; a redelivery requeues them as before. The provider has already received HTTP 200, so do not rely on it automatically retrying a later background failure. No production latency guarantee is implied by local tests. The worker does not use Redis yet: the outbox is the PostgreSQL table, so no extra dependency is needed.
+
+When enabled, the worker fetches Razorpay settlements once per scheduled run, then incrementally rechecks every batch with an active `PENDING_SETTLEMENT_DATA` row. A batch signed off in the meantime is skipped. Reconciliation runs even when the settlement fetch is empty, allowing pending rows older than `SETTLEMENT_PENDING_WINDOW_DAYS` to transition to `EXCEPTION` (`UNRESOLVED`).
 
 #### Per-batch write lock
 
