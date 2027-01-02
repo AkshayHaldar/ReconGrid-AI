@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, Numeric, String
+from sqlalchemy import JSON, Boolean, DateTime, Numeric, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -14,6 +14,10 @@ from app.models.base import TimestampMixin, UUIDMixin
 class RazorpaySettlement(Base, UUIDMixin, TimestampMixin):
     __tablename__ = "razorpay_settlements"
 
+    # Which payment gateway the payout came from. Every row so far is Razorpay.
+    gateway_name: Mapped[str] = mapped_column(
+        String(32), default="razorpay", server_default=text("'razorpay'"), nullable=False
+    )
     settlement_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)  # Net amount credited
     gross_amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False, default=Decimal("0.00"))
