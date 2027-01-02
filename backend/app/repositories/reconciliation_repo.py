@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.reconciliation_log import ReconciliationBatch, ReconciliationLog, audit_columns
+from app.models.reconciliation_log_settlement import ReconciliationLogSettlement
 from app.utils.ledger_cursor import decode_cursor, encode_cursor, query_scope
 from app.utils.money import to_decimal
 
@@ -39,7 +40,18 @@ class ReconciliationRepository:
         """Bulk appends new immutable decision logs in a single flush."""
         if not logs_data:
             return []
-        logs = [ReconciliationLog(**data) for data in logs_data]
+        logs = []
+        for data in logs_data:
+            # "settlement_ids" lists every payout of a batched match (first one is rzp_settlement_id).
+            fields = {key: value for key, value in data.items() if key != "settlement_ids"}
+            log = ReconciliationLog(**fields)
+            settlement_ids = data.get("settlement_ids") or []
+            if len(settlement_ids) > 1:
+                log.settlement_links = [
+                    ReconciliationLogSettlement(rzp_settlement_id=settlement_id, position=position)
+                    for position, settlement_id in enumerate(settlement_ids)
+                ]
+            logs.append(log)
         self.session.add_all(logs)
         await self.session.flush()
         return logs
@@ -127,8 +139,11 @@ class ReconciliationRepository:
             )
             if claimed is None:
                 raise StaleDecisionError(current.id)
+            carried = changes.get("rzp_settlement_id", current.rzp_settlement_id) == current.rzp_settlement_id
             replacements[current.id] = {
                 "id": successor_id,
+                # A decision on the same payout keeps every leg of a batched match; re-pointing drops them.
+                "settlement_ids": current.settlement_db_ids if carried else None,
                 "batch_id": current.batch_id,
                 "bank_tx_id": current.bank_tx_id,
                 "rzp_settlement_id": current.rzp_settlement_id,
@@ -241,7 +256,14 @@ class ReconciliationRepository:
             ReconciliationLog.batch_id == batch_id,
             ReconciliationLog.superseded.is_(False),
             ReconciliationLog.human_action.is_(None),
-            ReconciliationLog.rzp_settlement_id.in_(settlement_db_ids),
+            or_(
+                ReconciliationLog.rzp_settlement_id.in_(settlement_db_ids),
+                ReconciliationLog.id.in_(
+                    select(ReconciliationLogSettlement.reconciliation_log_id).where(
+                        ReconciliationLogSettlement.rzp_settlement_id.in_(settlement_db_ids)
+                    )
+                ),
+            ),
         )
         return set((await self.session.scalars(stmt)).all())
 
@@ -379,7 +401,17 @@ class ReconciliationRepository:
             base_query = base_query.where(ReconciliationLog.rzp_settlement_id == settlement_id)
         if settlement_ids is not None:
             # Rows linked to any of these settlements (a waterfall card); an empty set matches nothing.
-            base_query = base_query.where(ReconciliationLog.rzp_settlement_id.in_(sorted(settlement_ids)))
+            ids = sorted(settlement_ids)
+            base_query = base_query.where(
+                or_(
+                    ReconciliationLog.rzp_settlement_id.in_(ids),
+                    ReconciliationLog.id.in_(
+                        select(ReconciliationLogSettlement.reconciliation_log_id).where(
+                            ReconciliationLogSettlement.rzp_settlement_id.in_(ids)
+                        )
+                    ),
+                )
+            )
         if from_date and from_date.strip():
             try:
                 ist = ZoneInfo("Asia/Kolkata")

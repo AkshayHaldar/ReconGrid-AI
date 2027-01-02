@@ -551,6 +551,7 @@ def test_migration_backfills_existing_rows_into_a_valid_chain(tmp_path, monkeypa
     conn.close()
 
     command.upgrade(cfg, "0002")
+    command.upgrade(cfg, "head")  # ORM reads of a log also load its payout links
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session

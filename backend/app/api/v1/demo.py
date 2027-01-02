@@ -65,6 +65,7 @@ async def reset_demo_dataset(
         delete(RazorpaySettlement).where(
             RazorpaySettlement.is_test_mode == True,
             RazorpaySettlement.id.not_in(SettlementRepository.frozen_settlement_ids(include_superseded=True)),
+            RazorpaySettlement.id.not_in(SettlementRepository.frozen_leg_settlement_ids(include_superseded=True)),
         )
     )
     await db.commit()

@@ -78,6 +78,8 @@ class ReconciliationRecordItem(BaseModel):
     # Matched Settlement info
     rzp_settlement_db_id: str | None = None
     rzp_settlement_id: str | None = None
+    # Every payout behind this row: one id, or 2 to 3 for a batched bank credit (rzp_settlement_id is the first).
+    rzp_settlement_ids: list[str] = Field(default_factory=list)
     rzp_amount: Decimal | None = Field(default=None, decimal_places=2)
     rzp_gross_amount: Decimal | None = Field(default=None, decimal_places=2)
     rzp_fees: Decimal | None = Field(default=None, decimal_places=2)

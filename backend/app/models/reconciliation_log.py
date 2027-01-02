@@ -147,6 +147,27 @@ class ReconciliationLog(Base, UUIDMixin, TimestampMixin):
         "QaInteractionLog",
         back_populates="reconciliation_log",
     )
+    # Only BATCHED_SETTLEMENT logs have rows here (every payout of the batch, first one at position 0).
+    settlement_links: Mapped[list["ReconciliationLogSettlement"]] = relationship(
+        "ReconciliationLogSettlement",
+        order_by="ReconciliationLogSettlement.position",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+    @property
+    def settlements(self) -> list["RazorpaySettlement"]:
+        """Every payout this log covers: all legs of a batched match, else the single linked payout."""
+        if self.settlement_links:
+            return [link.settlement for link in self.settlement_links]
+        return [self.rzp_settlement] if self.rzp_settlement is not None else []
+
+    @property
+    def settlement_db_ids(self) -> list[str]:
+        """DB ids of every payout this log covers, first payout first."""
+        if self.settlement_links:
+            return [link.rzp_settlement_id for link in self.settlement_links]
+        return [self.rzp_settlement_id] if self.rzp_settlement_id is not None else []
 
     def _values(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in AUDITED_FIELDS}
