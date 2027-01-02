@@ -3,6 +3,8 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import pytest
+
 from app.models.bank_transaction import BankTransaction
 from app.models.razorpay_settlement import RazorpaySettlement
 from app.services.diagnostics import DiagnosticsService
@@ -195,3 +197,39 @@ def test_diagnostics_tds_194o_estimated_fee():
     assert result.match_status == "MATCHED"
     assert result.diagnostic_type == "TDS_194O_DEDUCTION"
     assert "1% TDS u/s 194-O" in result.diagnostic_note
+
+
+def _debit(amount, description):
+    return BankTransaction(
+        date=datetime.now(UTC), amount=Decimal(amount), direction="DEBIT", description=description, row_hash="h_debit"
+    )
+
+
+def _rent_settlement():
+    return RazorpaySettlement(settlement_id="setl_rent", amount=Decimal("50000.00"), gross_amount=Decimal("51200.00"))
+
+
+def test_diagnostics_ordinary_debit_is_not_a_reversal():
+    result = DiagnosticsService.evaluate_delta(_debit("15000.00", "OFFICE RENT AUGUST"), _rent_settlement())
+    assert result.diagnostic_type == "UNRESOLVED"
+    assert result.match_status == "EXCEPTION"
+
+
+def test_diagnostics_debit_with_hint_but_larger_than_the_payout_is_not_a_reversal():
+    result = DiagnosticsService.evaluate_delta(_debit("60000.00", "DR/CHARGEBACK REVERSAL"), _rent_settlement())
+    assert result.match_status == "EXCEPTION"
+
+
+def test_diagnostics_debit_without_reversal_wording_is_not_a_reversal():
+    result = DiagnosticsService.evaluate_delta(_debit("50000.00", "VENDOR TRANSFER"), _rent_settlement())
+    assert result.match_status == "EXCEPTION"
+
+
+@pytest.mark.parametrize(
+    "narration", ["DR/CMS1/CHARGEBACK", "charged back by issuer", "Settlement clawback", "REVERSED"]
+)
+@pytest.mark.parametrize("amount", ["50000.00", "51200.00"])
+def test_diagnostics_debit_reversal_on_net_or_gross_amount(amount, narration):
+    result = DiagnosticsService.evaluate_delta(_debit(amount, narration), _rent_settlement())
+    assert result.diagnostic_type == "REVERSAL"
+    assert result.match_status == "MATCHED"

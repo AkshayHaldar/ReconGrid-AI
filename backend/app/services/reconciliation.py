@@ -213,6 +213,7 @@ class ReconciliationEngine:
 
             for bank_tx in sorted_bank_txs:
                 bank_amount = to_decimal(bank_tx.amount)
+                is_debit = (bank_tx.direction or "").upper() == "DEBIT"
                 bank_utr = bank_tx.utr.strip().upper() if bank_tx.utr else None
                 norm_bank_utr = _normalize_utr(bank_utr) if bank_utr else ""
                 tx_ts = _to_utc_timestamp(bank_tx.date)
@@ -258,7 +259,7 @@ class ReconciliationEngine:
 
                     if candidates:
                         candidate, diag_eval = _pick_best_candidate(candidates)
-                        if is_amount_matching(bank_amount, to_decimal(candidate.amount), tolerance):
+                        if not is_debit and is_amount_matching(bank_amount, to_decimal(candidate.amount), tolerance):
                             tier = "TIER_1"
                             status = "MATCHED"
                             diagnostic_type = "EXACT_MATCH"
@@ -299,7 +300,9 @@ class ReconciliationEngine:
                                     break
                             if is_match:
                                 candidate, diag_eval = _pick_best_candidate(s_candidates)
-                                if is_amount_matching(bank_amount, to_decimal(candidate.amount), tolerance):
+                                if not is_debit and is_amount_matching(
+                                    bank_amount, to_decimal(candidate.amount), tolerance
+                                ):
                                     tier = "TIER_1"
                                     status = "SUGGESTED"
                                     diagnostic_type = "EXACT_MATCH"
@@ -318,7 +321,7 @@ class ReconciliationEngine:
                                 break
 
                 # --- TIER 2: Fuzzy Match on Descriptor Text ---
-                if not candidate and bank_tx.description:
+                if not candidate and not is_debit and bank_tx.description:
                     with tracer.start_as_current_span("recon.tier2_fuzzy_similarity"):
                         from app.utils.fuzzy import normalize_descriptor
 
@@ -369,8 +372,9 @@ class ReconciliationEngine:
                         if time_diff <= date_window_sec:
                             s_amt = entry.amount
                             s_gross = entry.gross
-                            if is_amount_matching(bank_amount, s_amt, tolerance) or (
-                                s_gross > Decimal("0.00") and is_amount_matching(bank_amount, s_gross, tolerance)
+                            if not is_debit and (
+                                is_amount_matching(bank_amount, s_amt, tolerance)
+                                or (s_gross > Decimal("0.00") and is_amount_matching(bank_amount, s_gross, tolerance))
                             ):
                                 date_candidates.append((time_diff, entry.s))
                             elif bank_amount <= (s_gross if s_gross > Decimal("0.00") else s_amt) + tolerance:
@@ -395,7 +399,7 @@ class ReconciliationEngine:
                 # Complexity budget: Candidates in ±4-day window bucketed and bounded to top 40 by time proximity.
                 # Pairs (k=2): O(N log N) via two-pointer scan on amount-sorted array.
                 # Triplets (k=3): O(N^2) bounded two-pointer scan on top 20 candidates.
-                if not candidate and bank_amount > Decimal("0.00"):
+                if not candidate and not is_debit and bank_amount > Decimal("0.00"):
                     with tracer.start_as_current_span("recon.tier3b_subset_sum"):
                         window_setls = [
                             entry.s
