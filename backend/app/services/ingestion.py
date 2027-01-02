@@ -17,6 +17,7 @@ from app.repositories.settlement_repo import SettlementRepository
 from app.schemas.bank import BankUploadResponse
 from app.services.batch_lock import ensure_batch_unlocked
 from app.services.reconciliation import ReconciliationEngine
+from app.utils.balance_check import check_statement_balance
 from app.utils.csv_parser import BankCsvParser, CsvRowLimitExceededError
 from app.utils.pdf_parser import (
     BANK_PASSWORD_FORMATS,
@@ -196,6 +197,7 @@ class IngestionService:
                 valid_rows_count,
                 validation_errors,
                 uploaded_txs,
+                balance_rows,
             ) = await self._consume_parsed_rows(iter(pdf_rows), batch_id=batch_id)
         else:
             parsed_mappings = _parse_column_mappings(column_mappings)
@@ -230,6 +232,7 @@ class IngestionService:
                         valid_rows_count,
                         validation_errors,
                         uploaded_txs,
+                        balance_rows,
                     ) = await self._consume_parsed_rows(row_iter, batch_id=batch_id)
                 except CsvRowLimitExceededError:
                     _raise_row_limit_exceeded(max_rows)
@@ -268,6 +271,15 @@ class IngestionService:
             incremental=True,
         )
 
+        balance_check = check_statement_balance(balance_rows)
+        if balance_check and not balance_check.is_balanced:
+            logger.warning(
+                "bank_statement_balance_mismatch",
+                filename=filename,
+                batch_id=batch_id,
+                difference=str(balance_check.difference),
+            )
+
         logger.info(
             "bank_statement_ingestion_completed",
             filename=filename,
@@ -287,13 +299,14 @@ class IngestionService:
             duplicate_count=duplicate_count,
             reconciled_immediately=len(reconciled_logs),
             validation_errors=validation_errors,
+            balance_check=balance_check,
         )
 
     async def _consume_parsed_rows(
         self,
         row_iter: Iterator[dict[str, Any]],
         batch_id: str,
-    ) -> tuple[int, int, int, int, list[str], dict[Any, Any]]:
+    ) -> tuple[int, int, int, int, list[str], dict[Any, Any], list[dict[str, Any]]]:
         """Stream parsed rows into repository upserts without materializing a full list."""
         parsed_rows_count = 0
         inserted_count = 0
@@ -301,6 +314,8 @@ class IngestionService:
         valid_rows_count = 0
         validation_errors: list[str] = []
         uploaded_txs: dict[Any, Any] = {}
+        # Only the fields the balance check reads, so the raw rows are not kept in memory.
+        balance_rows: list[dict[str, Any]] = []
         batch_locked = False
 
         for row in row_iter:
@@ -318,10 +333,9 @@ class IngestionService:
                 batch_locked = True
             valid_rows_count += 1
             row["batch_id"] = batch_id
+            balance_rows.append({key: row.get(key) for key in ("date", "amount", "direction", "balance")})
             tx, created = await self.bank_repo.upsert_transaction(row)
-            # A globally duplicated row belongs only to the batch that first imported it.
-            if tx.batch_id == batch_id:
-                uploaded_txs[tx.id] = tx
+            uploaded_txs[tx.id] = tx
             if created:
                 inserted_count += 1
             else:
@@ -334,6 +348,7 @@ class IngestionService:
             valid_rows_count,
             validation_errors,
             uploaded_txs,
+            balance_rows,
         )
 
     # Maintain backward compatibility for any direct call
