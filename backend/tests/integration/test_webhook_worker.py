@@ -20,10 +20,10 @@ from app.models.razorpay_settlement import RazorpaySettlement
 from app.models.webhook_event import ProcessedWebhookEvent
 
 
-def event_payload(event_id: str) -> dict:
+def event_payload(event_id: str, event_type: str = "settlement.processed") -> dict:
     return {
         "id": event_id,
-        "event": "settlement.processed",
+        "event": event_type,
         "payload": {"settlement": {"entity": {"id": "setl_" + event_id, "amount": 10000, "fees": 100, "tax": 18}}},
     }
 
@@ -34,7 +34,11 @@ def signed(payload: dict) -> dict:
     return {"content": body, "headers": {"X-Razorpay-Signature": sig, "Content-Type": "application/json"}}
 
 
-async def queue_events(*event_ids: str, age: timedelta = timedelta(0)) -> None:
+async def queue_events(
+    *event_ids: str,
+    age: timedelta = timedelta(0),
+    event_type: str = "settlement.processed",
+) -> None:
     """Rows exactly as the webhook route leaves them, last touched `age` ago."""
     touched = datetime.now(UTC) - age
     async with webhooks.async_session_factory() as db:
@@ -42,9 +46,9 @@ async def queue_events(*event_ids: str, age: timedelta = timedelta(0)) -> None:
             db.add(
                 ProcessedWebhookEvent(
                     razorpay_event_id=event_id,
-                    event_type="settlement.processed",
+                    event_type=event_type,
                     processing_status="QUEUED",
-                    payload=event_payload(event_id),
+                    payload=event_payload(event_id, event_type),
                     received_at=touched,
                     created_at=touched,
                     updated_at=touched,
@@ -127,6 +131,25 @@ async def test_event_left_queued_by_a_crash_is_recovered_once_it_is_stale(reconc
     assert reconcile.await_count == 2
     assert await worker.drain_once() == 0
     assert reconcile.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("test_mode", [False, True])
+@pytest.mark.parametrize("event_type", ["settlement.processed", "settlement.failed"])
+async def test_webhook_settlement_uses_configured_mode(monkeypatch, test_mode, event_type):
+    monkeypatch.setattr(settings, "IS_TEST_MODE", test_mode)
+    event_id = f"evt_mode_{event_type.rsplit('.', 1)[-1]}_{test_mode}"
+    await queue_events(event_id, event_type=event_type)
+
+    assert await webhooks.reconcile_webhook_event(event_id) is True
+
+    async with webhooks.async_session_factory() as db:
+        settlement = await db.scalar(
+            select(RazorpaySettlement).where(RazorpaySettlement.settlement_id == "setl_" + event_id)
+        )
+    assert settlement is not None
+    assert settlement.is_test_mode is test_mode
+    assert settlement.status == ("failed" if event_type == "settlement.failed" else "processed")
 
 
 @pytest.mark.asyncio
